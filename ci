@@ -224,6 +224,7 @@ workflow_installed() {
 # user's index or the working tree.
 snapshot_commit() {
   local index_file real_index top
+  local base_ref="$1"
   top="$(git rev-parse --show-toplevel)"
   index_file="$(mktemp "${TMPDIR:-/tmp}/ci-index.XXXXXX")"
   rm -f "$index_file"
@@ -240,6 +241,11 @@ snapshot_commit() {
   if ! GIT_INDEX_FILE="$index_file" git add -A 2>/dev/null; then
     rm -f "$index_file"
     die "could not stage the working tree"
+  fi
+  local remote_blob
+  remote_blob="$(git rev-parse "${base_ref}:${WORKFLOW_PATH}" 2>/dev/null || true)"
+  if [ -n "$remote_blob" ]; then
+    GIT_INDEX_FILE="$index_file" git update-index --cacheinfo "100644,${remote_blob},${WORKFLOW_PATH}" 2>/dev/null || true
   fi
   local tree
   tree="$(GIT_INDEX_FILE="$index_file" git write-tree)"
@@ -330,6 +336,7 @@ cmd_run() {
     die "the ${WORKFLOW_NAME} workflow is not on ${branch} of ${slug}. run: ci install"
   fi
 
+  git fetch --quiet origin "${branch}:refs/remotes/origin/${branch}" 2>/dev/null || true
   local ref
   local started
   started="$(date +%s)"
@@ -337,7 +344,7 @@ cmd_run() {
     ref="$(git rev-parse HEAD)"
   else
     guard_bulk
-    ref="$(snapshot_commit)"
+    ref="$(snapshot_commit "origin/${branch}")"
   fi
   local snapshot_done
   snapshot_done="$(date +%s)"
@@ -450,10 +457,34 @@ EOF
 $(jq -n --arg tree "$tree" --arg parent "$base" '{message: "ci: add the agent command runner workflow", tree: $tree, parents: [$parent]}')
 EOF
 )"
-  gh api --method PATCH "repos/${slug}/git/refs/heads/${branch}" \
-    --input - <<EOF >/dev/null
+  if gh api --method PATCH "repos/${slug}/git/refs/heads/${branch}" \
+    --input - <<EOF >/dev/null 2>&1
 $(jq -n --arg sha "$commit" '{sha: $sha}')
 EOF
+  then
+    return 0
+  fi
+  local install_branch="ci/install-${WORKFLOW_NAME}"
+  if gh api "repos/${slug}/git/ref/heads/${install_branch}" >/dev/null 2>&1; then
+    gh api --method PATCH "repos/${slug}/git/refs/heads/${install_branch}" \
+      --input - <<EOF >/dev/null
+$(jq -n --arg sha "$commit" '{sha: $sha, force: true}')
+EOF
+  else
+    gh api --method POST "repos/${slug}/git/refs" \
+      --input - <<EOF >/dev/null
+$(jq -n --arg branch "$install_branch" --arg sha "$commit" '{ref: ("refs/heads/" + $branch), sha: $sha}')
+EOF
+  fi
+  local existing
+  existing="$(gh pr list --repo "$slug" --head "$install_branch" --state open --json number --jq '.[0].number' 2>/dev/null || true)"
+  if [ -z "$existing" ]; then
+    gh pr create --repo "$slug" --base "$branch" --head "$install_branch" \
+      --title "ci: add the agent command runner workflow" \
+      --body "Adds the workflow that runs agent commands on a GitHub hosted runner. Install it once per repository." \
+      >/dev/null
+  fi
+  return 1
 }
 
 cmd_install() {
@@ -485,8 +516,11 @@ cmd_install() {
       info "ci: ${WORKFLOW_PATH} is already on ${remote_branch} of ${target}"
       return 0
     fi
-    install_remote "$target" "$remote_branch"
-    info "ci: installed ${WORKFLOW_PATH} on ${remote_branch} of ${target}"
+    if install_remote "$target" "$remote_branch"; then
+      info "ci: installed ${WORKFLOW_PATH} on ${remote_branch} of ${target}"
+    else
+      info "ci: ${target} needs a pull request. one was opened for ${WORKFLOW_PATH}"
+    fi
     return 0
   fi
 
