@@ -210,6 +210,7 @@ default_branch() {
 
 require_repo() {
   git rev-parse --show-toplevel >/dev/null 2>&1 || die "not inside a git repository"
+  git rev-parse --verify HEAD >/dev/null 2>&1 || die "this repository has no commit yet. make one first."
   command -v gh >/dev/null 2>&1 || die "gh is not installed"
   gh auth status >/dev/null 2>&1 || die "gh is not authenticated. run: gh auth login"
 }
@@ -428,16 +429,66 @@ cmd_run() {
   esac
 }
 
+# Installs the workflow into a repository that has no local checkout. The
+# commit is built through the API so no clone is needed.
+install_remote() {
+  local slug="$1" branch="$2"
+  local base blob tree commit
+  base="$(gh api "repos/${slug}/git/ref/heads/${branch}" --jq .object.sha)"
+  blob="$(gh api --method POST "repos/${slug}/git/blobs" \
+    --input - <<EOF | jq -r .sha
+$(jq -n --arg content "$(base64 < "$WORKFLOW_FILE" | tr -d '\n')" '{content: $content, encoding: "base64"}')
+EOF
+)"
+  tree="$(gh api --method POST "repos/${slug}/git/trees" \
+    --input - <<EOF | jq -r .sha
+$(jq -n --arg base "$base" --arg blob "$blob" '{base_tree: $base, tree: [{path: "'"$WORKFLOW_PATH"'", mode: "100644", type: "blob", sha: $blob}]}')
+EOF
+)"
+  commit="$(gh api --method POST "repos/${slug}/git/commits" \
+    --input - <<EOF | jq -r .sha
+$(jq -n --arg tree "$tree" --arg parent "$base" '{message: "ci: add the agent command runner workflow", tree: $tree, parents: [$parent]}')
+EOF
+)"
+  gh api --method PATCH "repos/${slug}/git/refs/heads/${branch}" \
+    --input - <<EOF >/dev/null
+$(jq -n --arg sha "$commit" '{sha: $sha}')
+EOF
+}
+
 cmd_install() {
   local direct=0
   local force=0
+  local target=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --direct) direct=1; shift ;;
       --force) force=1; shift ;;
-      *) die "usage: ci install [--direct] [--force]" ;;
+      --repo)
+        target="${2:?--repo needs a value}"
+        shift 2
+        ;;
+      --repo=*)
+        target="${1#*=}"
+        shift
+        ;;
+      *) die "usage: ci install [--direct] [--force] [--repo OWNER/NAME]" ;;
     esac
   done
+
+  if [ -n "$target" ]; then
+    command -v gh >/dev/null 2>&1 || die "gh is not installed"
+    gh auth status >/dev/null 2>&1 || die "gh is not authenticated. run: gh auth login"
+    local remote_branch
+    remote_branch="$(gh api "repos/${target}" --jq .default_branch)"
+    if [ "$force" -eq 0 ] && workflow_installed "$target" "$remote_branch"; then
+      info "ci: ${WORKFLOW_PATH} is already on ${remote_branch} of ${target}"
+      return 0
+    fi
+    install_remote "$target" "$remote_branch"
+    info "ci: installed ${WORKFLOW_PATH} on ${remote_branch} of ${target}"
+    return 0
+  fi
 
   require_repo
   local slug branch
