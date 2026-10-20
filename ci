@@ -1,0 +1,575 @@
+#!/usr/bin/env bash
+# ci: run heavy commands on a GitHub Actions runner, keep light ones local.
+# The classifier decides. Anything not on the light allowlist goes to CI.
+set -euo pipefail
+
+CI_SELF="${BASH_SOURCE[0]}"
+while [ -L "$CI_SELF" ]; do
+  CI_DIR="$(cd -P "$(dirname "$CI_SELF")" && pwd)"
+  CI_SELF="$(readlink "$CI_SELF")"
+  case "$CI_SELF" in
+    /*) ;;
+    *) CI_SELF="$CI_DIR/$CI_SELF" ;;
+  esac
+done
+CI_HOME="$(cd -P "$(dirname "$CI_SELF")" && pwd)"
+ALLOWLIST_FILE="$CI_HOME/light-allowlist.txt"
+WORKFLOW_FILE="$CI_HOME/agent-command.yml"
+WORKFLOW_NAME="agent-command"
+WORKFLOW_PATH=".github/workflows/${WORKFLOW_NAME}.yml"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ci-runs"
+
+LIGHT_PATTERNS=()
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+info() {
+  printf '%s\n' "$*"
+}
+
+load_allowlist() {
+  LIGHT_PATTERNS=()
+  local file line
+  for file in "$ALLOWLIST_FILE" "$HOME/.config/ci/allow" ".ci-allow"; do
+    [ -f "$file" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%%#*}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      [ -n "$line" ] || continue
+      LIGHT_PATTERNS+=("$line")
+    done < "$file"
+  done
+}
+
+matches_pattern() {
+  local word="$1" pattern
+  for pattern in "${LIGHT_PATTERNS[@]}"; do
+    if [[ "$word" == $pattern ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Strip wrappers so the real head word is visible.
+strip_wrappers() {
+  local -a words=("$@")
+  local head
+  while [ "${#words[@]}" -gt 0 ]; do
+    head="${words[0]}"
+    if [[ "$head" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+      words=("${words[@]:1}")
+      continue
+    fi
+    case "$head" in
+      sudo|doas|nohup|setsid|exec|env|command|stdbuf)
+        words=("${words[@]:1}")
+        ;;
+      time|nice|ionice)
+        words=("${words[@]:1}")
+        if [ "${#words[@]}" -gt 0 ] && [[ "${words[0]}" == -* || "${words[0]}" =~ ^[0-9] ]]; then
+          words=("${words[@]:1}")
+        fi
+        ;;
+      timeout)
+        words=("${words[@]:1}")
+        if [ "${#words[@]}" -gt 0 ] && [[ "${words[0]}" == -* || "${words[0]}" =~ ^[0-9] ]]; then
+          words=("${words[@]:1}")
+        fi
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  printf '%s\n' "${words[*]}"
+}
+
+is_version_only() {
+  local -a words=("$@")
+  [ "${#words[@]}" -eq 0 ] && return 0
+  case "${words[0]}" in
+    -v|--version|version|-V|--help|-h) return 0 ;;
+  esac
+  return 1
+}
+
+# Echoes heavy with a reason, or light.
+classify_head() {
+  local -a words=("$@")
+  [ "${#words[@]}" -eq 0 ] && return 0
+  local head="${words[0]}"
+  local rest=("${words[@]:1}")
+
+  case "$head" in
+    git)
+      local sub="${rest[0]:-}"
+      case "$sub" in
+        gc|repack|prune|maintenance|filter-branch|lfs|filter-repo)
+          printf 'heavy: git %s rewrites the object store\n' "$sub"
+          return 0
+          ;;
+      esac
+      return 0
+      ;;
+    gh)
+      return 0
+      ;;
+    npm|pnpm|yarn|bun|bunx|npx|deno)
+      if is_version_only "${rest[@]}"; then
+        return 0
+      fi
+      printf 'heavy: %s %s installs or runs a toolchain\n' "$head" "${rest[0]:-}"
+      return 0
+      ;;
+    node)
+      if is_version_only "${rest[@]}"; then
+        return 0
+      fi
+      printf 'heavy: node %s executes arbitrary code\n' "${rest[0]:-}"
+      return 0
+      ;;
+    python|python3)
+      if is_version_only "${rest[@]}"; then
+        return 0
+      fi
+      printf 'heavy: python %s executes arbitrary code\n' "${rest[0]:-}"
+      return 0
+      ;;
+  esac
+
+  if matches_pattern "$head"; then
+    return 0
+  fi
+  printf 'heavy: %s is not on the light allowlist\n' "$head"
+}
+
+# Splits a command into segments on shell separators.
+split_segments() {
+  printf '%s\n' "$1" | sed -e 's/&&/\n/g' -e 's/||/\n/g' -e 's/;/\n/g' -e 's/|/\n/g'
+}
+
+# Echoes light, or heavy with a reason.
+classify_command() {
+  local command="$1"
+  local segment
+  local verdict reason
+  while IFS= read -r segment; do
+    segment="${segment#"${segment%%[![:space:]]*}"}"
+    segment="${segment%"${segment##*[![:space:]]}"}"
+    [ -n "$segment" ] || continue
+    local -a words=()
+    read -r -a words <<< "$segment"
+    local stripped
+    stripped="$(strip_wrappers "${words[@]}")"
+    read -r -a words <<< "$stripped"
+    [ "${#words[@]}" -gt 0 ] || continue
+    verdict="$(classify_head "${words[@]}")"
+    if [ -n "$verdict" ]; then
+      printf '%s\n' "$verdict"
+      return 0
+    fi
+  done < <(split_segments "$command")
+  printf 'light\n'
+}
+
+cmd_classify() {
+  [ "$#" -ge 1 ] || die "usage: ci classify <command>"
+  load_allowlist
+  local command="$*"
+  local verdict
+  verdict="$(classify_command "$command")"
+  if [ "$verdict" = "light" ]; then
+    printf 'light\n'
+  else
+    printf '%s\n' "$verdict"
+  fi
+}
+
+repo_slug() {
+  gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null
+}
+
+CI_CLEANUP_BRANCH=""
+CI_CLEANUP_KEEP=0
+
+cleanup_remote_branch() {
+  [ -n "$CI_CLEANUP_BRANCH" ] || return 0
+  [ "$CI_CLEANUP_KEEP" -eq 1 ] && return 0
+  git push --quiet origin --delete "$CI_CLEANUP_BRANCH" >/dev/null 2>&1 || true
+  CI_CLEANUP_BRANCH=""
+}
+
+default_branch() {
+  gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null
+}
+
+require_repo() {
+  git rev-parse --show-toplevel >/dev/null 2>&1 || die "not inside a git repository"
+  command -v gh >/dev/null 2>&1 || die "gh is not installed"
+  gh auth status >/dev/null 2>&1 || die "gh is not authenticated. run: gh auth login"
+}
+
+workflow_installed() {
+  local slug="$1" branch="$2"
+  gh api "repos/${slug}/contents/${WORKFLOW_PATH}?ref=${branch}" >/dev/null 2>&1
+}
+
+# Builds a commit that holds the current working tree without touching the
+# user's index or the working tree.
+snapshot_commit() {
+  local index_file real_index top
+  top="$(git rev-parse --show-toplevel)"
+  index_file="$(mktemp "${TMPDIR:-/tmp}/ci-index.XXXXXX")"
+  rm -f "$index_file"
+  real_index="$(cd "$top" && git rev-parse --git-path index)"
+  case "$real_index" in
+    /*) ;;
+    *) real_index="$top/$real_index" ;;
+  esac
+  if [ -f "$real_index" ]; then
+    cp "$real_index" "$index_file"
+  else
+    GIT_INDEX_FILE="$index_file" git read-tree HEAD
+  fi
+  if ! GIT_INDEX_FILE="$index_file" git add -A 2>/dev/null; then
+    rm -f "$index_file"
+    die "could not stage the working tree"
+  fi
+  local tree
+  tree="$(GIT_INDEX_FILE="$index_file" git write-tree)"
+  rm -f "$index_file"
+  git -c user.name="ci" -c user.email="ci@localhost" commit-tree "$tree" -p HEAD \
+    -m "ci: agent snapshot $(date -Is)" 2>/dev/null
+}
+
+# Refuses to package a bulk directory that git would happily commit.
+guard_bulk() {
+  local top
+  top="$(git rev-parse --show-toplevel)"
+  local dir
+  for dir in node_modules .next dist build target vendor; do
+    [ -e "$top/$dir" ] || continue
+    if ! git check-ignore -q "$top/$dir" 2>/dev/null; then
+      die "refusing to package: $dir exists and is not ignored by git. commit it, ignore it, or remove it."
+    fi
+  done
+  local bytes
+  bytes="$(git ls-files --others --exclude-standard -z 2>/dev/null \
+    | xargs -0 -r stat -c %s 2>/dev/null \
+    | awk '{ total += $1 } END { print total + 0 }')"
+  if [ "${bytes:-0}" -gt 52428800 ]; then
+    die "refusing to package: untracked files total $((bytes / 1024 / 1024))MB. commit them, ignore them, or remove them."
+  fi
+}
+
+cmd_run() {
+  local command=""
+  local deps="auto"
+  local timeout_minutes="30"
+  local committed=0
+  local keep=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --deps)
+        deps="${2:?--deps needs a value}"
+        shift 2
+        ;;
+      --deps=*)
+        deps="${1#*=}"
+        shift
+        ;;
+      --timeout)
+        timeout_minutes="${2:?--timeout needs a value}"
+        shift 2
+        ;;
+      --timeout=*)
+        timeout_minutes="${1#*=}"
+        shift
+        ;;
+      --committed)
+        committed=1
+        shift
+        ;;
+      --keep)
+        keep=1
+        shift
+        ;;
+      --)
+        shift
+        command="$*"
+        break
+        ;;
+      *)
+        if [ -n "$command" ]; then
+          command="$command $1"
+        else
+          command="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  [ -n "$command" ] || die "usage: ci run [--deps auto|install|none] [--timeout N] [--committed] -- <command>"
+
+  require_repo
+  local slug branch
+  slug="$(repo_slug)"
+  [ -n "$slug" ] || die "could not resolve the GitHub repository for this checkout"
+  branch="$(default_branch)"
+  [ -n "$branch" ] || die "could not resolve the default branch"
+
+  if ! workflow_installed "$slug" "$branch"; then
+    die "the ${WORKFLOW_NAME} workflow is not on ${branch} of ${slug}. run: ci install"
+  fi
+
+  local ref
+  local started
+  started="$(date +%s)"
+  if [ "$committed" -eq 1 ]; then
+    ref="$(git rev-parse HEAD)"
+  else
+    guard_bulk
+    ref="$(snapshot_commit)"
+  fi
+  local snapshot_done
+  snapshot_done="$(date +%s)"
+
+  local remote_branch="ci/agent-$(date +%Y%m%d-%H%M%S)-$$"
+  git push --quiet --force origin "${ref}:refs/heads/${remote_branch}" \
+    || die "could not push ${remote_branch} to origin"
+  local push_done
+  push_done="$(date +%s)"
+
+  CI_CLEANUP_BRANCH="$remote_branch"
+  CI_CLEANUP_KEEP="$keep"
+  trap cleanup_remote_branch EXIT
+
+  local encoded label
+  encoded="$(printf '%s' "$command" | base64 | tr -d '\n')"
+  label="agent-$(date +%H%M%S)-$$"
+
+  gh workflow run "$WORKFLOW_NAME" \
+    --repo "$slug" \
+    --ref "$remote_branch" \
+    -f "cmd_b64=${encoded}" \
+    -f "label=${label}" \
+    -f "deps=${deps}" \
+    -f "timeout=${timeout_minutes}" >/dev/null \
+    || die "could not dispatch the workflow"
+
+  local run_id=""
+  local attempt=0
+  while [ "$attempt" -lt 40 ]; do
+    run_id="$(gh run list --repo "$slug" --workflow "$WORKFLOW_NAME" --limit 30 \
+      --json databaseId,displayTitle,status 2>/dev/null \
+      | jq -r --arg title "ci: ${label}" '.[] | select(.displayTitle == $title) | .databaseId' \
+      | head -1)"
+    [ -n "$run_id" ] && break
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+  [ -n "$run_id" ] || die "the workflow run for ${label} never appeared"
+  local dispatched
+  dispatched="$(date +%s)"
+
+  local url
+  url="https://github.com/${slug}/actions/runs/${run_id}"
+  info "ci: dispatched ${label}"
+  info "ci: run ${url}"
+
+  local conclusion=""
+  while true; do
+    conclusion="$(gh run view "$run_id" --repo "$slug" --json status,conclusion \
+      --jq '.status + " " + (.conclusion // "")' 2>/dev/null || echo "")"
+    case "$conclusion" in
+      completed*) break ;;
+    esac
+    sleep 5
+  done
+  local finished
+  finished="$(date +%s)"
+
+  local log_file
+  mkdir -p "$CACHE_DIR"
+  log_file="${CACHE_DIR}/${run_id}.log"
+  gh run view "$run_id" --repo "$slug" --log > "$log_file" 2>/dev/null || true
+
+  local extracted
+  extracted="${CACHE_DIR}/${run_id}.out"
+  awk '
+    index($0, "<<<CI_OUTPUT_START>>>") { capture = 1; next }
+    index($0, "<<<CI_OUTPUT_END>>>") { capture = 0; next }
+    capture { print }
+  ' "$log_file" \
+    | sed -E 's/\x1b\[[0-9;]*m//g' \
+    | sed -E 's/^[^\t]*\t[^\t]*\t[0-9TZ:.-]+ ?//' \
+    > "$extracted"
+
+  if [ -s "$extracted" ]; then
+    cat "$extracted"
+  else
+    info "ci: no captured output. full log at ${log_file}"
+  fi
+
+  info "ci: log ${log_file}"
+  info "ci: run  ${url}"
+  info "ci: time snapshot $((snapshot_done - started))s, push $((push_done - snapshot_done))s, queue $((dispatched - push_done))s, job $((finished - dispatched))s, log $(( $(date +%s) - finished ))s, total $(( $(date +%s) - started ))s"
+
+  case "$conclusion" in
+    *success*) exit 0 ;;
+    *) exit 1 ;;
+  esac
+}
+
+cmd_install() {
+  local direct=0
+  local force=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --direct) direct=1; shift ;;
+      --force) force=1; shift ;;
+      *) die "usage: ci install [--direct] [--force]" ;;
+    esac
+  done
+
+  require_repo
+  local slug branch
+  slug="$(repo_slug)"
+  branch="$(default_branch)"
+
+  if [ "$force" -eq 0 ] && workflow_installed "$slug" "$branch"; then
+    info "ci: ${WORKFLOW_PATH} is already on ${branch} of ${slug}"
+    return 0
+  fi
+
+  git fetch --quiet origin "refs/heads/${branch}:refs/remotes/origin/${branch}"
+
+  local index_file tree commit
+  index_file="$(mktemp "${TMPDIR:-/tmp}/ci-index.XXXXXX")"
+  rm -f "$index_file"
+  GIT_INDEX_FILE="$index_file" git read-tree "origin/${branch}"
+  mkdir -p .github/workflows
+  cp "$WORKFLOW_FILE" "$WORKFLOW_PATH"
+  GIT_INDEX_FILE="$index_file" git add -- "$WORKFLOW_PATH"
+  tree="$(GIT_INDEX_FILE="$index_file" git write-tree)"
+  rm -f "$index_file"
+  commit="$(git -c user.name="ci" -c user.email="ci@localhost" commit-tree "$tree" -p "origin/${branch}" \
+    -m "ci: add the agent command runner workflow")"
+
+  if [ "$direct" -eq 1 ]; then
+    git push --quiet origin "${commit}:refs/heads/${branch}" \
+      || die "could not push the workflow to ${branch}"
+    info "ci: installed ${WORKFLOW_PATH} on ${branch} of ${slug}"
+    return 0
+  fi
+
+  local install_branch="ci/install-${WORKFLOW_NAME}"
+  git push --quiet --force origin "${commit}:refs/heads/${install_branch}"
+  gh pr create --repo "$slug" --base "$branch" --head "$install_branch" \
+    --title "ci: add the agent command runner workflow" \
+    --body "Adds the workflow that runs agent commands on a GitHub hosted runner. Install it once per repository." \
+    >/dev/null || die "could not open the pull request"
+  info "ci: opened a pull request for ${WORKFLOW_PATH} on ${slug}"
+}
+
+cmd_doctor() {
+  local problems=0
+  info "ci: checking the setup"
+  if command -v gh >/dev/null 2>&1; then
+    info "ci: gh present"
+  else
+    info "ci: gh missing"
+    problems=$((problems + 1))
+  fi
+  if gh auth status >/dev/null 2>&1; then
+    info "ci: gh authenticated"
+  else
+    info "ci: gh not authenticated"
+    problems=$((problems + 1))
+  fi
+  if git rev-parse --show-toplevel >/dev/null 2>&1; then
+    local slug branch
+    slug="$(repo_slug)"
+    branch="$(default_branch)"
+    info "ci: repository ${slug} on ${branch}"
+    if workflow_installed "$slug" "$branch"; then
+      info "ci: workflow installed"
+    else
+      info "ci: workflow missing. run: ci install"
+      problems=$((problems + 1))
+    fi
+  else
+    info "ci: not inside a git repository"
+  fi
+  if gh api "/users/$(gh api /user --jq .login)/settings/billing/actions" >/dev/null 2>&1; then
+    gh api "/users/$(gh api /user --jq .login)/settings/billing/actions" \
+      --jq '"ci: minutes used " + (.total_minutes_used|tostring) + " of " + (.total_minutes_available|tostring)' || true
+  else
+    info "ci: usage numbers are not readable with this token"
+  fi
+  return "$problems"
+}
+
+cmd_runs() {
+  local limit="${1:-10}"
+  require_repo
+  local slug
+  slug="$(repo_slug)"
+  gh run list --repo "$slug" --workflow "$WORKFLOW_NAME" --limit "$limit" \
+    --json databaseId,displayTitle,status,conclusion,createdAt,url \
+    --template '{{range .}}{{.createdAt}}  {{.status}}  {{.conclusion}}  {{.displayTitle}}  {{.url}}{{"\n"}}{{end}}'
+}
+
+cmd_cleanup() {
+  require_repo
+  local slug
+  slug="$(repo_slug)"
+  local branch
+  while IFS= read -r branch; do
+    [ -n "$branch" ] || continue
+    git push --quiet origin --delete "$branch" >/dev/null 2>&1 </dev/null || true
+    git branch -D "$branch" >/dev/null 2>&1 || true
+    info "ci: removed ${branch}"
+  done < <(git branch -r --list 'origin/ci/agent-*' | sed -E 's/^[[:space:]]*//; s|^origin/||')
+}
+
+usage() {
+  cat <<'USAGE'
+ci: run heavy commands on a GitHub Actions runner.
+
+  ci classify <command>          light or heavy, with the reason
+  ci run [--deps M] [--timeout N] [--committed] -- <command>
+                                  run the command on a runner, print the output
+  ci install [--direct]          install the runner workflow in this repository
+  ci runs [N]                    list recent runner runs
+  ci cleanup                     delete leftover ci/agent-* branches
+  ci doctor                      check the setup
+
+Light commands run on the laptop. Everything else goes to CI.
+USAGE
+}
+
+main() {
+  load_allowlist
+  local command="${1:-help}"
+  shift || true
+  case "$command" in
+    classify) cmd_classify "$@" ;;
+    run) cmd_run "$@" ;;
+    install) cmd_install "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    runs) cmd_runs "$@" ;;
+    cleanup) cmd_cleanup "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage; die "unknown command: ${command}" ;;
+  esac
+}
+
+main "$@"

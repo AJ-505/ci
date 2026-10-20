@@ -1,0 +1,101 @@
+# Commands that may run on the laptop without a CI round trip.
+# One glob pattern per line. Matched against the head word of every segment
+# of a command, after wrappers such as sudo, time, env and nohup are stripped.
+# A segment that matches nothing here is heavy and must go to CI.
+# Blank lines and lines starting with # are ignored.
+
+# File and directory inspection
+ls
+cat
+bat
+head
+tail
+less
+more
+wc
+stat
+file
+du
+df
+tree
+readlink
+realpath
+basename
+dirname
+
+# Text and data
+echo
+printf
+sed
+awk
+sort
+uniq
+cut
+tr
+tee
+jq
+yq
+diff
+cmp
+md5sum
+sha1sum
+sha256sum
+base64
+xxd
+column
+paste
+split
+comm
+
+# Search
+rg
+ripgrep
+grep
+egrep
+fgrep
+find
+fd
+ag
+locate
+
+# Shell and system
+which
+type
+command
+true
+false
+sleep
+seq
+date
+env
+printenv
+uname
+hostname
+id
+whoami
+groups
+pwd
+cd
+
+# Processes and memory
+ps
+pgrep
+free
+vmstat
+iostat
+uptime
+pc
+swapon
+nproc
+
+# Version control. Only the subcommands listed as heavy in the CLI are blocked.
+git
+
+# GitHub CLI. Read only or cheap writes. Never heavy.
+gh
+
+# Agent harnesses
+opencode
+t3
+codex
+claude
