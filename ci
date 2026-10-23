@@ -194,14 +194,14 @@ repo_slug() {
   gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null
 }
 
-CI_CLEANUP_BRANCH=""
+CI_CLEANUP_TAG=""
 CI_CLEANUP_KEEP=0
 
-cleanup_remote_branch() {
-  [ -n "$CI_CLEANUP_BRANCH" ] || return 0
+cleanup_remote_tag() {
+  [ -n "$CI_CLEANUP_TAG" ] || return 0
   [ "$CI_CLEANUP_KEEP" -eq 1 ] && return 0
-  git push --quiet origin --delete "$CI_CLEANUP_BRANCH" >/dev/null 2>&1 || true
-  CI_CLEANUP_BRANCH=""
+  git push --quiet origin ":refs/tags/${CI_CLEANUP_TAG}" >/dev/null 2>&1 || true
+  CI_CLEANUP_TAG=""
 }
 
 default_branch() {
@@ -349,15 +349,15 @@ cmd_run() {
   local snapshot_done
   snapshot_done="$(date +%s)"
 
-  local remote_branch="ci/agent-$(date +%Y%m%d-%H%M%S)-$$"
-  git push --quiet --force origin "${ref}:refs/heads/${remote_branch}" \
-    || die "could not push ${remote_branch} to origin"
+  local remote_tag="ci-agent-$(date +%Y%m%d-%H%M%S)-$$"
+  git push --quiet --force origin "${ref}:refs/tags/${remote_tag}" \
+    || die "could not push ${remote_tag} to origin"
   local push_done
   push_done="$(date +%s)"
 
-  CI_CLEANUP_BRANCH="$remote_branch"
+  CI_CLEANUP_TAG="$remote_tag"
   CI_CLEANUP_KEEP="$keep"
-  trap cleanup_remote_branch EXIT
+  trap cleanup_remote_tag EXIT
 
   local encoded label
   encoded="$(printf '%s' "$command" | base64 | tr -d '\n')"
@@ -365,7 +365,7 @@ cmd_run() {
 
   gh workflow run "$WORKFLOW_NAME" \
     --repo "$slug" \
-    --ref "$remote_branch" \
+    --ref "refs/tags/${remote_tag}" \
     -f "cmd_b64=${encoded}" \
     -f "label=${label}" \
     -f "deps=${deps}" \
@@ -616,13 +616,12 @@ cmd_cleanup() {
   require_repo
   local slug
   slug="$(repo_slug)"
-  local branch
-  while IFS= read -r branch; do
-    [ -n "$branch" ] || continue
-    git push --quiet origin --delete "$branch" >/dev/null 2>&1 </dev/null || true
-    git branch -D "$branch" >/dev/null 2>&1 || true
-    info "ci: removed ${branch}"
-  done < <(git branch -r --list 'origin/ci/agent-*' | sed -E 's/^[[:space:]]*//; s|^origin/||')
+  local ref
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    git push --quiet origin ":${ref}" >/dev/null 2>&1 </dev/null || true
+    info "ci: removed ${ref#refs/*/}"
+  done < <(git ls-remote origin 'refs/tags/ci-agent-*' 'refs/heads/ci/agent-*' 2>/dev/null | awk '{print $2}')
 }
 
 usage() {
@@ -634,7 +633,7 @@ ci: run heavy commands on a GitHub Actions runner.
                                   run the command on a runner, print the output
   ci install [--direct]          install the runner workflow in this repository
   ci runs [N]                    list recent runner runs
-  ci cleanup                     delete leftover ci/agent-* branches
+  ci cleanup                     delete leftover ci-agent-* tags (and old ci/agent-* branches)
   ci doctor                      check the setup
 
 Light commands run on the laptop. Everything else goes to CI.
