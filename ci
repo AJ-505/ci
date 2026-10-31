@@ -245,7 +245,7 @@ snapshot_commit() {
   local remote_blob
   remote_blob="$(git rev-parse "${base_ref}:${WORKFLOW_PATH}" 2>/dev/null || true)"
   if [ -n "$remote_blob" ]; then
-    GIT_INDEX_FILE="$index_file" git update-index --cacheinfo "100644,${remote_blob},${WORKFLOW_PATH}" 2>/dev/null || true
+    GIT_INDEX_FILE="$index_file" git update-index --add --cacheinfo "100644,${remote_blob},${WORKFLOW_PATH}" 2>/dev/null || true
   fi
   local tree
   tree="$(GIT_INDEX_FILE="$index_file" git write-tree)"
