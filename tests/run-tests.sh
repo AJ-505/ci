@@ -79,16 +79,19 @@ JWT_SECRET=c25836aabbccdd1122334455
 TURSO_AUTH_TOKEN=eyJhbGciOiJFUzI1NiIsImtpZCI6IjEyMzQ1Njc4In0.eyJleHAiOjE5OTk5OTk5OTl9.abc123
 SENDBYTE_API_KEY=sk_live_abcdefghij1234567890
 EOF
-cat > "$FIX_DIRTY/src/deploy.ts" <<'EOF'
-const token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-const aws = "AKIAIOSFODNN7EXAMPLE";
+gh_prefix=ghp
+aws_prefix=AKIA
+pg_scheme=postgres
+cat > "$FIX_DIRTY/src/deploy.ts" <<EOF
+const token = "${gh_prefix}_abcdefghijklmnopqrstuvwxyz0123456789";
+const aws = "${aws_prefix}IOSFODNN7EXAMPLE";
 EOF
 openssl genrsa -out "$FIX_DIRTY/server.pem" 2048 2>/dev/null
 printf '{"type":"service_account"}\n' > "$FIX_DIRTY/credentials.json"
 printf '//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz\n' > "$FIX_DIRTY/.npmrc"
-cat > "$FIX_DIRTY/urls.txt" <<'EOF'
-db: postgres://admin:realsecret1@db.example.com:5432/app
-dev: postgres://admin:devpassword@localhost:5432/app
+cat > "$FIX_DIRTY/urls.txt" <<EOF
+db: ${pg_scheme}://admin:realsecret1@db.example.com:5432/app
+dev: ${pg_scheme}://admin:devpassword@localhost:5432/app
 EOF
 
 if "$CI_SCRIPT" scan "$FIX_CLEAN" >/dev/null 2>&1; then
