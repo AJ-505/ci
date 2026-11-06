@@ -442,10 +442,18 @@ cmd_run() {
         keep=1
         shift
         ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
       --)
         shift
         command="$*"
         break
+        ;;
+      -*)
+        usage >&2
+        die "unknown option: $1"
         ;;
       *)
         if [ -n "$command" ]; then
@@ -458,7 +466,10 @@ cmd_run() {
     esac
   done
 
-  [ -n "$command" ] || die "usage: ci run [--deps auto|install|none] [--timeout N] [--committed] -- <command>"
+  if [ -z "$command" ]; then
+    usage >&2
+    exit 1
+  fi
 
   require_repo
   local slug branch

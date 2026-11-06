@@ -182,6 +182,68 @@ if [ "$FAILED" -eq 0 ]; then
   pass "scan accepts a clean ref"
 fi
 
+# help and unknown options must never reach the dispatch step
+HELP_STUB="$TEST_ROOT/help-stub"
+HELP_REPO="$TEST_ROOT/repo-help"
+GH_LOG="$TEST_ROOT/gh-calls.log"
+mkdir -p "$HELP_STUB"
+cat > "$HELP_STUB/gh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$GH_LOG"
+exit 0
+STUB
+chmod +x "$HELP_STUB/gh"
+make_repo "$HELP_REPO"
+
+# expect_usage <exit-code> <args...>: prints usage, touches neither gh nor the remote
+expect_usage() {
+  local want_rc="$1" rc=0 out
+  shift
+  rm -f "$GH_LOG"
+  out="$(cd "$HELP_REPO" && PATH="$HELP_STUB:$PATH" "$CI_SCRIPT" "$@" 2>&1)" || rc=$?
+  if [ -s "$GH_LOG" ]; then
+    fail "ci $* reached gh: $(cat "$GH_LOG")"
+  elif [ -n "$(remote_tags "$HELP_REPO")" ]; then
+    fail "ci $* pushed a tag"
+  elif [ "$rc" -ne "$want_rc" ] || ! grep -q 'ci run \[--deps' <<< "$out"; then
+    fail "ci $* did not print usage with exit $want_rc (got $rc)"
+  else
+    pass "ci $* prints usage and never dispatches"
+  fi
+}
+
+# expect_refusal <args...>: rejects the arguments, touches neither gh nor the remote
+expect_refusal() {
+  local rc=0 out
+  rm -f "$GH_LOG"
+  out="$(cd "$HELP_REPO" && PATH="$HELP_STUB:$PATH" "$CI_SCRIPT" "$@" 2>&1)" || rc=$?
+  if [ -s "$GH_LOG" ]; then
+    fail "ci $* reached gh: $(cat "$GH_LOG")"
+  elif [ -n "$(remote_tags "$HELP_REPO")" ]; then
+    fail "ci $* pushed a tag"
+  elif [ "$rc" -eq 0 ] || ! grep -q 'unknown option' <<< "$out"; then
+    fail "ci $* was not refused (exit $rc)"
+  else
+    pass "ci $* refuses an unknown option without dispatching"
+  fi
+}
+
+expect_usage 0 --help
+expect_usage 0 -h
+expect_usage 0 help
+expect_usage 0 run --help
+expect_usage 0 run -h
+expect_usage 1 run
+expect_refusal run --bogus -- pnpm build
+expect_refusal run --bogus
+expect_refusal run --deps auto --nope
+
+rm -f "$GH_LOG"
+out="$(cd "$HELP_REPO" && PATH="$STUB:$PATH" "$CI_SCRIPT" run -- --help 2>&1)" \
+  && grep -q dispatched <<< "$out" \
+  && pass "run -- --help still dispatches the literal command" \
+  || fail "run -- --help no longer dispatches: $out"
+
 # classify still works
 verdict="$("$CI_SCRIPT" classify "pnpm typecheck")"
 case "$verdict" in heavy*) pass "classify still sends toolchains to ci" ;; *) fail "classify broke" ;; esac
