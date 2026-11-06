@@ -409,12 +409,24 @@ guard_bulk() {
   fi
 }
 
+# Saves the run artifact into --out, or into the ci cache when no --out is given.
+download_artifact() {
+  local slug="$1" run_id="$2" out_dir="$3"
+  local dest="${out_dir:-${CACHE_DIR}/artifacts/${run_id}}"
+  mkdir -p "$dest"
+  gh run download "$run_id" --repo "$slug" --dir "$dest" >/dev/null \
+    || die "could not download the artifact of run ${run_id}"
+  info "ci: artifact saved to ${dest}"
+}
+
 cmd_run() {
   local command=""
   local deps="auto"
   local timeout_minutes="30"
   local committed=0
   local keep=0
+  local artifact=""
+  local out_dir=""
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -432,6 +444,22 @@ cmd_run() {
         ;;
       --timeout=*)
         timeout_minutes="${1#*=}"
+        shift
+        ;;
+      --artifact)
+        artifact="${2:?--artifact needs a path or glob}"
+        shift 2
+        ;;
+      --artifact=*)
+        artifact="${1#*=}"
+        shift
+        ;;
+      --out)
+        out_dir="${2:?--out needs a directory}"
+        shift 2
+        ;;
+      --out=*)
+        out_dir="${1#*=}"
         shift
         ;;
       --committed)
@@ -469,6 +497,13 @@ cmd_run() {
   if [ -z "$command" ]; then
     usage >&2
     exit 1
+  fi
+
+  if [ -n "$out_dir" ] && [ -z "$artifact" ]; then
+    die "--out needs --artifact"
+  fi
+  if [ -n "$out_dir" ] && [ -n "$(ls -A "$out_dir" 2>/dev/null)" ]; then
+    die "--out ${out_dir} is not empty. pick a new directory."
   fi
 
   require_repo
@@ -519,13 +554,15 @@ cmd_run() {
       -f "cmd_b64=${encoded}" \
       -f "label=${label}" \
       -f "deps=${deps}" \
-      -f "timeout=${timeout_minutes}" >/dev/null 2>&1; then
+      -f "timeout=${timeout_minutes}" \
+      -f "artifact=${artifact}" >/dev/null 2>&1; then
     gh api -X POST "repos/${slug}/dispatches" \
       -F "event_type=agent-command" \
       -F "client_payload[cmd_b64]=${encoded}" \
       -F "client_payload[label]=${label}" \
       -F "client_payload[deps]=${deps}" \
       -F "client_payload[timeout]=${timeout_minutes}" \
+      -F "client_payload[artifact]=${artifact}" \
       -F "client_payload[ref]=refs/tags/${remote_tag}" >/dev/null \
       || die "could not dispatch the workflow"
   fi
@@ -587,6 +624,10 @@ cmd_run() {
   info "ci: log ${log_file}"
   info "ci: run  ${url}"
   info "ci: time snapshot $((snapshot_done - started))s, push $((push_done - snapshot_done))s, queue $((dispatched - push_done))s, job $((finished - dispatched))s, log $(( $(date +%s) - finished ))s, total $(( $(date +%s) - started ))s"
+
+  if [ -n "$artifact" ]; then
+    download_artifact "$slug" "$run_id" "$out_dir"
+  fi
 
   case "$conclusion" in
     *success*) exit 0 ;;
@@ -798,8 +839,10 @@ usage() {
 ci: run heavy commands on a GitHub Actions runner.
 
   ci classify <command>          light or heavy, with the reason
-  ci run [--deps M] [--timeout N] [--committed] -- <command>
+  ci run [--deps M] [--timeout N] [--committed] [--artifact PATH [--out DIR]] -- <command>
                                   run the command on a runner, print the output
+                                  --artifact uploads PATH (a file or glob, on the runner)
+                                  and saves it to DIR (default: the ci cache)
   ci scan <path|git-ref>         scan a directory or a tree for secrets
   ci install [--direct]          install the runner workflow in this repository
   ci runs [N]                    list recent runner runs

@@ -247,6 +247,90 @@ out="$(cd "$HELP_REPO" && PATH="$STUB:$PATH" "$CI_SCRIPT" run -- --help 2>&1)" \
   && pass "run -- --help still dispatches the literal command" \
   || fail "run -- --help no longer dispatches: $out"
 
+# --artifact sends the path to the workflow and downloads the run artifact
+ART_STUB="$TEST_ROOT/artifact-stub"
+ART_LOG="$TEST_ROOT/artifact-gh.log"
+ART_REPO="$TEST_ROOT/repo-artifact"
+ART_OUT="$TEST_ROOT/artifact-out"
+mkdir -p "$ART_STUB"
+cat > "$ART_STUB/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CI_TEST_GH_LOG"
+case "$*" in
+  *"auth status"*) exit 0 ;;
+  *nameWithOwner*) printf 'AJ-505/selftest-fake\n' ;;
+  *defaultBranchRef*) printf 'main\n' ;;
+  *"contents/.github/workflows/agent-command.yml"*) exit 0 ;;
+  *"workflow run"*)
+    for arg in "$@"; do
+      case "$arg" in label=*) printf '%s' "${arg#label=}" > "$CI_TEST_GH_LOG.label" ;; esac
+    done
+    exit 0 ;;
+  *"run list"*)
+    printf '[{"databaseId":12345,"displayTitle":"ci: %s"}]\n' "$(cat "$CI_TEST_GH_LOG.label")" ;;
+  *"run view"*)
+    case "$*" in
+      *--log*) exit 0 ;;
+      *) printf 'completed success\n' ;;
+    esac
+    exit 0 ;;
+  *"run download"*) exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$ART_STUB/gh"
+make_repo "$ART_REPO"
+
+art_run() {
+  rm -f "$ART_LOG"
+  (cd "$ART_REPO" && PATH="$ART_STUB:$PATH" CI_TEST_GH_LOG="$ART_LOG" XDG_CACHE_HOME="$TEST_ROOT/cache" "$CI_SCRIPT" "$@" 2>&1)
+}
+
+if out="$(art_run run --artifact 'dist/*.AppImage' --out "$ART_OUT" -- pnpm build)"; then
+  if grep -qF -- "-f artifact=dist/*.AppImage" "$ART_LOG" \
+    && grep -qF -- "run download 12345" "$ART_LOG" \
+    && grep -qF -- "--dir $ART_OUT" "$ART_LOG" \
+    && grep -q "artifact saved to $ART_OUT" <<< "$out"; then
+    pass "run --artifact passes the path and downloads into --out"
+  else
+    fail "run --artifact did not pass or download: $(cat "$ART_LOG")"
+  fi
+else
+  fail "run --artifact failed: $out"
+fi
+
+rm -rf "$TEST_ROOT/cache"
+if out="$(art_run run --artifact 'dist/*.AppImage' -- pnpm build)" \
+  && grep -qF -- "--dir $TEST_ROOT/cache/ci-runs/artifacts/12345" "$ART_LOG"; then
+  pass "run --artifact without --out downloads into the ci cache"
+else
+  fail "default artifact dir was wrong: $out $(cat "$ART_LOG")"
+fi
+
+if out="$(art_run run -- pnpm build)" && ! grep -qF "run download" "$ART_LOG" && ! grep -qE 'artifact=[^ ]' "$ART_LOG"; then
+  pass "run without --artifact neither sends nor downloads an artifact"
+else
+  fail "plain run touched the artifact path: $out"
+fi
+
+if out="$(art_run run --out "$ART_OUT" -- pnpm build)"; then
+  fail "run accepted --out without --artifact"
+elif grep -q -- "--out needs --artifact" <<< "$out" && [ ! -s "$ART_LOG" ]; then
+  pass "--out without --artifact is refused before dispatch"
+else
+  fail "--out without --artifact was not refused cleanly: $out"
+fi
+
+NONEMPTY_OUT="$TEST_ROOT/artifact-nonempty"
+mkdir -p "$NONEMPTY_OUT" && touch "$NONEMPTY_OUT/old.AppImage"
+if out="$(art_run run --artifact 'dist/*.AppImage' --out "$NONEMPTY_OUT" -- pnpm build)"; then
+  fail "run accepted a non-empty --out"
+elif grep -q "is not empty" <<< "$out" && [ ! -s "$ART_LOG" ]; then
+  pass "a non-empty --out is refused before dispatch"
+else
+  fail "non-empty --out was not refused cleanly: $out"
+fi
+
 # classify still works
 verdict="$("$CI_SCRIPT" classify "pnpm typecheck")"
 case "$verdict" in heavy*) pass "classify still sends toolchains to ci" ;; *) fail "classify broke" ;; esac
