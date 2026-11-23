@@ -331,6 +331,62 @@ else
   fail "non-empty --out was not refused cleanly: $out"
 fi
 
+# install obeys --direct and never touches the working tree
+INSTALL_STUB="$TEST_ROOT/install-stub"
+INSTALL_LOG="$TEST_ROOT/install-gh.log"
+INSTALL_REPO="$TEST_ROOT/repo-install"
+mkdir -p "$INSTALL_STUB"
+cat > "$INSTALL_STUB/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in *"--input -"*) cat > /dev/null ;; esac
+printf '%s\n' "$*" >> "$CI_TEST_GH_LOG"
+sha=0123456789abcdef0123456789abcdef01234567
+case "$*" in
+  *"auth status"*) exit 0 ;;
+  *nameWithOwner*) printf 'AJ-505/selftest-fake\n' ;;
+  *"contents/.github/workflows/agent-command.yml"*) exit 1 ;;
+  *".default_branch"*) printf 'main\n' ;;
+  *"git/ref/heads/ci/install-"*) exit 1 ;;
+  *"git/ref/heads/main"*) printf '%s\n' "$sha" ;;
+  *"git/blobs"*|*"git/trees"*|*"git/commits"*) printf '{"sha":"%s"}\n' "$sha" ;;
+  *"pr list"*) exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$INSTALL_STUB/gh"
+make_repo "$INSTALL_REPO"
+mkdir -p "$INSTALL_REPO/sub/dir"
+
+install_run() {
+  rm -f "$INSTALL_LOG"
+  (cd "$INSTALL_REPO/sub/dir" && PATH="$INSTALL_STUB:$PATH" CI_TEST_GH_LOG="$INSTALL_LOG" "$CI_SCRIPT" install "$@" 2>&1)
+}
+
+if out="$(install_run --repo AJ-505/other)" \
+  && ! grep -q -- "--method PATCH repos/AJ-505/other/git/refs/heads/main" "$INSTALL_LOG" \
+  && grep -q -- "--method POST repos/AJ-505/other/git/refs" "$INSTALL_LOG" \
+  && grep -q "pr create --repo AJ-505/other" "$INSTALL_LOG"; then
+  pass "install --repo without --direct opens a pull request and leaves the default branch alone"
+else
+  fail "install --repo without --direct touched the default branch: $out $(cat "$INSTALL_LOG")"
+fi
+
+if out="$(install_run --repo AJ-505/other --direct)" \
+  && grep -q -- "--method PATCH repos/AJ-505/other/git/refs/heads/main" "$INSTALL_LOG" \
+  && ! grep -q "pr create" "$INSTALL_LOG"; then
+  pass "install --repo --direct pushes to the default branch without a pull request"
+else
+  fail "install --repo --direct did not push directly: $out $(cat "$INSTALL_LOG")"
+fi
+
+if out="$(install_run)" \
+  && grep -q "pr create --repo AJ-505/selftest-fake" "$INSTALL_LOG" \
+  && [ -z "$(git -C "$INSTALL_REPO" status --porcelain)" ]; then
+  pass "install from a subdirectory targets the checkout and leaves the working tree clean"
+else
+  fail "install from a subdirectory went wrong: $out $(git -C "$INSTALL_REPO" status --porcelain)"
+fi
+
 # classify still works
 verdict="$("$CI_SCRIPT" classify "pnpm typecheck")"
 case "$verdict" in heavy*) pass "classify still sends toolchains to ci" ;; *) fail "classify broke" ;; esac
