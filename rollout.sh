@@ -2,9 +2,14 @@
 set -euo pipefail
 
 CI_HOME="$(cd "$(dirname "$0")" && pwd)"
-WORKFLOW_FILE="$CI_HOME/agent-command.yml"
+WORKFLOW_FILE="$CI_HOME/.github/workflows/agent-command.yml"
 WORKFLOW_PATH=".github/workflows/agent-command.yml"
 OWNER="AJ-505"
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
 
 usage() {
   cat <<'USAGE'
@@ -49,7 +54,7 @@ deploy_workflow() {
 }
 
 cmd_deploy() {
-  local repo branch remote updated=0 skipped=0 failed=0
+  local repo branch updated=0 skipped=0 failed=0
   local local_hash remote_hash
   local_hash="$(sha256sum "$WORKFLOW_FILE" | cut -d' ' -f1)"
   while IFS= read -r repo; do
