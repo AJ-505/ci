@@ -14,7 +14,7 @@ while [ -L "$CI_SELF" ]; do
 done
 CI_HOME="$(cd -P "$(dirname "$CI_SELF")" && pwd)"
 ALLOWLIST_FILE="$CI_HOME/light-allowlist.txt"
-WORKFLOW_FILE="$CI_HOME/agent-command.yml"
+WORKFLOW_FILE="$CI_HOME/.github/workflows/agent-command.yml"
 WORKFLOW_NAME="agent-command"
 WORKFLOW_PATH=".github/workflows/${WORKFLOW_NAME}.yml"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ci-runs"
@@ -292,7 +292,7 @@ split_segments() {
 classify_command() {
   local command="$1"
   local segment
-  local verdict reason
+  local verdict
   while IFS= read -r segment; do
     segment="${segment#"${segment%%[![:space:]]*}"}"
     segment="${segment%"${segment##*[![:space:]]}"}"
@@ -531,7 +531,8 @@ cmd_run() {
   local snapshot_done
   snapshot_done="$(date +%s)"
 
-  local remote_tag="ci-agent-$(date +%Y%m%d-%H%M%S)-$$"
+  local remote_tag
+  remote_tag="ci-agent-$(date +%Y%m%d-%H%M%S)-$$"
   git push --quiet --force origin "${ref}:refs/tags/${remote_tag}" \
     || die "could not push ${remote_tag} to origin"
   local push_done
@@ -635,131 +636,93 @@ cmd_run() {
   esac
 }
 
-# Installs the workflow into a repository that has no local checkout. The
-# commit is built through the API so no clone is needed.
-install_remote() {
+gh_send() {
+  local method="$1" path="$2" body="$3"
+  gh api --method "$method" "$path" --input - <<< "$body"
+}
+
+workflow_commit() {
   local slug="$1" branch="$2"
-  local base blob tree commit
-  base="$(gh api "repos/${slug}/git/ref/heads/${branch}" --jq .object.sha)"
-  blob="$(gh api --method POST "repos/${slug}/git/blobs" \
-    --input - <<EOF | jq -r .sha
-$(jq -n --arg content "$(base64 < "$WORKFLOW_FILE" | tr -d '\n')" '{content: $content, encoding: "base64"}')
-EOF
-)"
-  tree="$(gh api --method POST "repos/${slug}/git/trees" \
-    --input - <<EOF | jq -r .sha
-$(jq -n --arg base "$base" --arg blob "$blob" '{base_tree: $base, tree: [{path: "'"$WORKFLOW_PATH"'", mode: "100644", type: "blob", sha: $blob}]}')
-EOF
-)"
-  commit="$(gh api --method POST "repos/${slug}/git/commits" \
-    --input - <<EOF | jq -r .sha
-$(jq -n --arg tree "$tree" --arg parent "$base" '{message: "ci: add the agent command runner workflow", tree: $tree, parents: [$parent]}')
-EOF
-)"
-  if gh api --method PATCH "repos/${slug}/git/refs/heads/${branch}" \
-    --input - <<EOF >/dev/null 2>&1
-$(jq -n --arg sha "$commit" '{sha: $sha}')
-EOF
-  then
-    return 0
-  fi
+  local base blob tree
+  base="$(gh api "repos/${slug}/git/ref/heads/${branch}" --jq .object.sha)" \
+    || die "could not read ${branch} of ${slug}"
+  blob="$(gh_send POST "repos/${slug}/git/blobs" \
+    "$(jq -n --arg content "$(base64 < "$WORKFLOW_FILE" | tr -d '\n')" '{content: $content, encoding: "base64"}')" \
+    | jq -r .sha)"
+  tree="$(gh_send POST "repos/${slug}/git/trees" \
+    "$(jq -n --arg base "$base" --arg blob "$blob" --arg path "$WORKFLOW_PATH" '{base_tree: $base, tree: [{path: $path, mode: "100644", type: "blob", sha: $blob}]}')" \
+    | jq -r .sha)"
+  gh_send POST "repos/${slug}/git/commits" \
+    "$(jq -n --arg tree "$tree" --arg parent "$base" '{message: "ci: add the agent command runner workflow", tree: $tree, parents: [$parent]}')" \
+    | jq -r .sha
+}
+
+open_install_pr() {
+  local slug="$1" branch="$2" commit="$3"
   local install_branch="ci/install-${WORKFLOW_NAME}"
   if gh api "repos/${slug}/git/ref/heads/${install_branch}" >/dev/null 2>&1; then
-    gh api --method PATCH "repos/${slug}/git/refs/heads/${install_branch}" \
-      --input - <<EOF >/dev/null
-$(jq -n --arg sha "$commit" '{sha: $sha, force: true}')
-EOF
+    gh_send PATCH "repos/${slug}/git/refs/heads/${install_branch}" \
+      "$(jq -n --arg sha "$commit" '{sha: $sha, force: true}')" >/dev/null
   else
-    gh api --method POST "repos/${slug}/git/refs" \
-      --input - <<EOF >/dev/null
-$(jq -n --arg branch "$install_branch" --arg sha "$commit" '{ref: ("refs/heads/" + $branch), sha: $sha}')
-EOF
-  fi
+    gh_send POST "repos/${slug}/git/refs" \
+      "$(jq -n --arg ref "refs/heads/${install_branch}" --arg sha "$commit" '{ref: $ref, sha: $sha}')" >/dev/null
+  fi || die "could not push ${install_branch} to ${slug}"
   local existing
   existing="$(gh pr list --repo "$slug" --head "$install_branch" --state open --json number --jq '.[0].number' 2>/dev/null || true)"
-  if [ -z "$existing" ]; then
-    gh pr create --repo "$slug" --base "$branch" --head "$install_branch" \
-      --title "ci: add the agent command runner workflow" \
-      --body "Adds the workflow that runs agent commands on a GitHub hosted runner. Install it once per repository." \
-      >/dev/null
-  fi
-  return 1
+  [ -n "$existing" ] && return 0
+  gh pr create --repo "$slug" --base "$branch" --head "$install_branch" \
+    --title "ci: add the agent command runner workflow" \
+    --body "Adds the workflow that runs agent commands on a GitHub hosted runner. Install it once per repository." \
+    >/dev/null || die "could not open the pull request on ${slug}"
 }
 
 cmd_install() {
   local direct=0
   local force=0
-  local target=""
+  local slug=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --direct) direct=1; shift ;;
       --force) force=1; shift ;;
       --repo)
-        target="${2:?--repo needs a value}"
+        slug="${2:?--repo needs a value}"
         shift 2
         ;;
       --repo=*)
-        target="${1#*=}"
+        slug="${1#*=}"
         shift
         ;;
       *) die "usage: ci install [--direct] [--force] [--repo OWNER/NAME]" ;;
     esac
   done
 
-  if [ -n "$target" ]; then
-    command -v gh >/dev/null 2>&1 || die "gh is not installed"
-    gh auth status >/dev/null 2>&1 || die "gh is not authenticated. run: gh auth login"
-    local remote_branch
-    remote_branch="$(gh api "repos/${target}" --jq .default_branch)"
-    if [ "$force" -eq 0 ] && workflow_installed "$target" "$remote_branch"; then
-      info "ci: ${WORKFLOW_PATH} is already on ${remote_branch} of ${target}"
-      return 0
-    fi
-    if install_remote "$target" "$remote_branch"; then
-      info "ci: installed ${WORKFLOW_PATH} on ${remote_branch} of ${target}"
-    else
-      info "ci: ${target} needs a pull request. one was opened for ${WORKFLOW_PATH}"
-    fi
-    return 0
+  command -v gh >/dev/null 2>&1 || die "gh is not installed"
+  gh auth status >/dev/null 2>&1 || die "gh is not authenticated. run: gh auth login"
+  if [ -z "$slug" ]; then
+    git rev-parse --show-toplevel >/dev/null 2>&1 || die "not inside a git repository. pass --repo OWNER/NAME"
+    slug="$(repo_slug)" || die "could not resolve the GitHub repository for this checkout"
   fi
-
-  require_repo
-  local slug branch
-  slug="$(repo_slug)"
-  branch="$(default_branch)"
+  local branch
+  branch="$(gh api "repos/${slug}" --jq .default_branch)" || die "could not read ${slug}"
 
   if [ "$force" -eq 0 ] && workflow_installed "$slug" "$branch"; then
     info "ci: ${WORKFLOW_PATH} is already on ${branch} of ${slug}"
     return 0
   fi
 
-  git fetch --quiet origin "refs/heads/${branch}:refs/remotes/origin/${branch}"
-
-  local index_file tree commit
-  index_file="$(mktemp "${TMPDIR:-/tmp}/ci-index.XXXXXX")"
-  rm -f "$index_file"
-  GIT_INDEX_FILE="$index_file" git read-tree "origin/${branch}"
-  mkdir -p .github/workflows
-  cp "$WORKFLOW_FILE" "$WORKFLOW_PATH"
-  GIT_INDEX_FILE="$index_file" git add -- "$WORKFLOW_PATH"
-  tree="$(GIT_INDEX_FILE="$index_file" git write-tree)"
-  rm -f "$index_file"
-  commit="$(git -c user.name="ci" -c user.email="ci@localhost" commit-tree "$tree" -p "origin/${branch}" \
-    -m "ci: add the agent command runner workflow")"
+  local commit
+  commit="$(workflow_commit "$slug" "$branch")"
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "could not build the workflow commit on ${slug}"
 
   if [ "$direct" -eq 1 ]; then
-    git push --quiet origin "${commit}:refs/heads/${branch}" \
-      || die "could not push the workflow to ${branch}"
+    gh_send PATCH "repos/${slug}/git/refs/heads/${branch}" \
+      "$(jq -n --arg sha "$commit" '{sha: $sha, force: false}')" >/dev/null \
+      || die "could not push the workflow to ${branch} of ${slug}"
     info "ci: installed ${WORKFLOW_PATH} on ${branch} of ${slug}"
     return 0
   fi
 
-  local install_branch="ci/install-${WORKFLOW_NAME}"
-  git push --quiet --force origin "${commit}:refs/heads/${install_branch}"
-  gh pr create --repo "$slug" --base "$branch" --head "$install_branch" \
-    --title "ci: add the agent command runner workflow" \
-    --body "Adds the workflow that runs agent commands on a GitHub hosted runner. Install it once per repository." \
-    >/dev/null || die "could not open the pull request"
+  open_install_pr "$slug" "$branch" "$commit"
   info "ci: opened a pull request for ${WORKFLOW_PATH} on ${slug}"
 }
 
@@ -844,7 +807,9 @@ ci: run heavy commands on a GitHub Actions runner.
                                   --artifact uploads PATH (a file or glob, on the runner)
                                   and saves it to DIR (default: the ci cache)
   ci scan <path|git-ref>         scan a directory or a tree for secrets
-  ci install [--direct]          install the runner workflow in this repository
+  ci install [--direct] [--force] [--repo OWNER/NAME]
+                                  install the runner workflow by pull request,
+                                  or straight onto the default branch with --direct
   ci runs [N]                    list recent runner runs
   ci cleanup                     delete leftover ci-agent-* tags (and old ci/agent-* branches)
   ci doctor                      check the setup
