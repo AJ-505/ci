@@ -24,6 +24,12 @@ case "\$*" in
       case "\$arg" in label=*) printf '%s' "\${arg#label=}" > "\$STUBDIR/label" ;; esac
     done
     exit 0 ;;
+  *"dispatches"*)
+    body="\$(cat)"
+    label="\$(printf '%s' "\$body" | jq -r '.inputs.label // empty' 2>/dev/null || true)"
+    printf '%s' "\$label" > "\$STUBDIR/label"
+    printf '{"workflow_run_id":12345,"html_url":"https://github.com/AJ-505/selftest-fake/actions/runs/12345"}\n'
+    exit 0 ;;
   *"run list"*)
     label="\$(cat "\$STUBDIR/label" 2>/dev/null || echo adhoc)"
     printf '[{"databaseId":12345,"displayTitle":"ci: %s"}]\n' "\$label" ;;
@@ -77,14 +83,16 @@ printf 'export const x = 1\n' > "$FIX_CLEAN/src/app.ts"
 cat > "$FIX_DIRTY/.env" <<'EOF'
 JWT_SECRET=c25836aabbccdd1122334455
 TURSO_AUTH_TOKEN=eyJhbGciOiJFUzI1NiIsImtpZCI6IjEyMzQ1Njc4In0.eyJleHAiOjE5OTk5OTk5OTl9.abc123
-SENDBYTE_API_KEY=sk_live_abcdefghij1234567890
 EOF
 gh_prefix=ghp
 aws_prefix=AKIA
+stripe_prefix=sk_live
 pg_scheme=postgres
+printf 'SENDBYTE_API_KEY=%s_abcdefghij1234567890\n' "$stripe_prefix" >> "$FIX_DIRTY/.env"
 cat > "$FIX_DIRTY/src/deploy.ts" <<EOF
 const token = "${gh_prefix}_abcdefghijklmnopqrstuvwxyz0123456789";
 const aws = "${aws_prefix}IOSFODNN7EXAMPLE";
+const stripe = "${stripe_prefix}_abcdefghij1234567890";
 EOF
 openssl genrsa -out "$FIX_DIRTY/server.pem" 2048 2>/dev/null
 printf '{"type":"service_account"}\n' > "$FIX_DIRTY/credentials.json"
@@ -103,16 +111,29 @@ fi
 if out="$("$CI_SCRIPT" scan "$FIX_DIRTY" 2>&1)"; then
   fail "scan accepts a dirty tree"
 else
-  for want in JWT_SECRET TURSO_AUTH_TOKEN server.pem credentials.json .npmrc github-token aws-access-key credentialed-url; do
-    grep -q "$want" <<< "$out" && continue
+  all=1
+  for want in JWT_SECRET TURSO_AUTH_TOKEN server.pem credentials.json .npmrc github-token aws-access-key stripe-key credentialed-url; do
+    if grep -q "$want" <<< "$out"; then continue; fi
     fail "scan missed $want"
+    all=0
   done
   if grep -q "localhost" <<< "$out"; then
     fail "scan flagged a localhost URL"
   else
     pass "scan flags real secrets, spares localhost URLs"
   fi
-  pass "scan catches every dirty fixture class"
+  if [ "$all" -eq 1 ]; then
+    pass "scan catches every dirty fixture class"
+  fi
+fi
+
+FALSE_POSITIVE="$TEST_ROOT/false-positive"
+mkdir -p "$FALSE_POSITIVE"
+printf 'NODE_OPTIONS=--max-old-space-size=4096\nGIT_COMMIT=abcdef0123456789abcdef0123456789abcdef01\n' > "$FALSE_POSITIVE/.env"
+if "$CI_SCRIPT" scan "$FALSE_POSITIVE" >/dev/null 2>&1; then
+  pass "scan accepts common path and option values in a .env"
+else
+  fail "scan still blocks NODE_OPTIONS or GIT_COMMIT"
 fi
 
 # end to end: the push gate
@@ -153,6 +174,42 @@ fi
 git -C "$DIRTY_REPO" reset -q
 rm -f "$DIRTY_REPO/token.pem"
 
+# export-ignore must not hide a file from the gate
+EXPORT_REPO="$TEST_ROOT/repo-export"
+make_repo "$EXPORT_REPO"
+printf 'secret.txt export-ignore\n' > "$EXPORT_REPO/.gitattributes"
+printf 'GITHUB_TOKEN=%s_abcdefghijklmnopqrstuvwxyz0123456789\n' "$gh_prefix" > "$EXPORT_REPO/secret.txt"
+git -C "$EXPORT_REPO" add -A
+git -C "$EXPORT_REPO" commit -qm export
+git -C "$EXPORT_REPO" push -q origin main
+if out="$(cd "$EXPORT_REPO" && PATH="$STUB:$PATH" "$CI_SCRIPT" run -- pnpm build 2>&1)"; then
+  fail "run pushed a tree where export-ignore hid a secret"
+else
+  if grep -q "secret.txt" <<< "$out"; then
+    pass "gate scans the exact tree, not git archive"
+  else
+    fail "export-ignore still hides a secret: $out"
+  fi
+fi
+
+# a secret in unpushed history also reaches the remote
+HISTORY_REPO="$TEST_ROOT/repo-history"
+make_repo "$HISTORY_REPO"
+printf 'TOKEN=%s_abcdefghijklmnopqrstuvwxyz0123456789\n' "$gh_prefix" > "$HISTORY_REPO/leak.txt"
+git -C "$HISTORY_REPO" add -A
+git -C "$HISTORY_REPO" commit -qm leak
+git -C "$HISTORY_REPO" rm -q leak.txt
+git -C "$HISTORY_REPO" commit -qm remove
+if out="$(cd "$HISTORY_REPO" && PATH="$STUB:$PATH" "$CI_SCRIPT" run -- pnpm build 2>&1)"; then
+  fail "run pushed a secret that lives only in unpushed history"
+else
+  if grep -q "leak.txt" <<< "$out"; then
+    pass "gate scans the history that the push would send"
+  else
+    fail "gate missed the unpushed secret: $out"
+  fi
+fi
+
 CLEAN_REPO="$TEST_ROOT/repo-clean"
 make_repo "$CLEAN_REPO"
 printf '.env\n' > "$CLEAN_REPO/.gitignore"
@@ -176,13 +233,12 @@ else
 fi
 
 # scan a git ref, and the --committed path
-if "$CI_SCRIPT" scan HEAD >/dev/null 2>&1; then
-  :
-else
-  fail "scan rejects a clean ref"
-fi
-if [ "$FAILED" -eq 0 ]; then
+rc=0
+"$CI_SCRIPT" scan HEAD >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 0 ]; then
   pass "scan accepts a clean ref"
+else
+  fail "scan rejects a clean ref (exit $rc)"
 fi
 
 # help and unknown options must never reach the dispatch step
@@ -247,6 +303,36 @@ out="$(cd "$HELP_REPO" && PATH="$STUB:$PATH" "$CI_SCRIPT" run -- --help 2>&1)" \
   && pass "run -- --help still dispatches the literal command" \
   || fail "run -- --help no longer dispatches: $out"
 
+# a command that contains a token is refused before any GitHub call
+rm -f "$GH_LOG"
+if out="$(cd "$HELP_REPO" && PATH="$HELP_STUB:$PATH" "$CI_SCRIPT" run -- "echo ${gh_prefix}_abcdefghijklmnopqrstuvwxyz0123456789" 2>&1)"; then
+  fail "run dispatched a command that contains a token"
+elif grep -q "the command contains a secret" <<< "$out" && [ ! -s "$GH_LOG" ]; then
+  pass "run refuses a command that contains a secret before any dispatch"
+else
+  fail "command secret gate went wrong: $out"
+fi
+
+# invalid values are refused before any GitHub call
+for bad in timeout:abc timeout:0 timeout:999 deps:maybe; do
+  key="${bad%%:*}"
+  val="${bad#*:}"
+  rm -f "$GH_LOG"
+  rc=0
+  out="$(cd "$HELP_REPO" && PATH="$HELP_STUB:$PATH" "$CI_SCRIPT" run "--$key" "$val" -- pnpm build 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] || [ -s "$GH_LOG" ]; then
+    fail "ci run --$key $val was accepted or reached gh"
+  else
+    pass "ci run --$key $val is refused before dispatch"
+  fi
+done
+
+if out="$("$CI_SCRIPT" version 2>&1)" && [ "$out" = "ci $(cat "$(dirname "$CI_SCRIPT")/VERSION")" ]; then
+  pass "version prints the VERSION file"
+else
+  fail "version is wrong: $out"
+fi
+
 # --artifact sends the path to the workflow and downloads the run artifact
 ART_STUB="$TEST_ROOT/artifact-stub"
 ART_LOG="$TEST_ROOT/artifact-gh.log"
@@ -265,6 +351,12 @@ case "$*" in
     for arg in "$@"; do
       case "$arg" in label=*) printf '%s' "${arg#label=}" > "$CI_TEST_GH_LOG.label" ;; esac
     done
+    exit 0 ;;
+  *"dispatches"*)
+    body="$(cat)"
+    printf '%s\n' "$(printf '%s' "$body" | jq -c .)" >> "$CI_TEST_GH_LOG"
+    printf '%s' "$(printf '%s' "$body" | jq -r '.inputs.label')" > "$CI_TEST_GH_LOG.label"
+    printf '{"workflow_run_id":12345,"html_url":"https://github.com/AJ-505/selftest-fake/actions/runs/12345"}\n'
     exit 0 ;;
   *"run list"*)
     printf '[{"databaseId":12345,"displayTitle":"ci: %s"}]\n' "$(cat "$CI_TEST_GH_LOG.label")" ;;
@@ -287,11 +379,12 @@ art_run() {
 }
 
 if out="$(art_run run --artifact 'dist/*.AppImage' --out "$ART_OUT" -- pnpm build)"; then
-  if grep -qF -- "-f artifact=dist/*.AppImage" "$ART_LOG" \
+  if grep -qF -- '"artifact":"dist/*.AppImage"' "$ART_LOG" \
+    && grep -qF -- "-n ci-artifact" "$ART_LOG" \
     && grep -qF -- "run download 12345" "$ART_LOG" \
     && grep -qF -- "--dir $ART_OUT" "$ART_LOG" \
     && grep -q "artifact saved to $ART_OUT" <<< "$out"; then
-    pass "run --artifact passes the path and downloads into --out"
+    pass "run --artifact passes the path and extracts it flat into --out"
   else
     fail "run --artifact did not pass or download: $(cat "$ART_LOG")"
   fi
@@ -311,6 +404,14 @@ if out="$(art_run run -- pnpm build)" && ! grep -qF "run download" "$ART_LOG" &&
   pass "run without --artifact neither sends nor downloads an artifact"
 else
   fail "plain run touched the artifact path: $out"
+fi
+
+out="$(art_run run -- printf '%s\n' "a b" 2>&1)" || true
+dispatched_cmd="$({ grep -o '{"ref".*}' "$ART_LOG" | head -1; } | jq -r '.inputs.cmd_b64' | base64 -d)"
+if grep -qF 'a\ b' <<< "$dispatched_cmd"; then
+  pass "run keeps argument boundaries for a multi-word argument"
+else
+  fail "run lost argument boundaries: $dispatched_cmd"
 fi
 
 if out="$(art_run run --out "$ART_OUT" -- pnpm build)"; then
@@ -387,11 +488,67 @@ else
   fail "install from a subdirectory went wrong: $out $(git -C "$INSTALL_REPO" status --porcelain)"
 fi
 
-# classify still works
-verdict="$("$CI_SCRIPT" classify "pnpm typecheck")"
-case "$verdict" in heavy*) pass "classify still sends toolchains to ci" ;; *) fail "classify broke" ;; esac
-verdict="$("$CI_SCRIPT" classify "ls -la")"
-[ "$verdict" = "light" ] && pass "classify still keeps reads local" || fail "classify broke on light commands"
+# an identical installed workflow is left alone
+UPD_STUB="$TEST_ROOT/update-stub"
+UPD_LOG="$TEST_ROOT/update-gh.log"
+UPD_REPO="$TEST_ROOT/repo-update"
+UPD_B64="$TEST_ROOT/workflow.b64"
+mkdir -p "$UPD_STUB"
+base64 < "$(dirname "$CI_SCRIPT")/.github/workflows/agent-command.yml" > "$UPD_B64"
+cat > "$UPD_STUB/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in *"--input -"*) cat > /dev/null ;; esac
+printf '%s\n' "$*" >> "$CI_TEST_GH_LOG"
+sha=0123456789abcdef0123456789abcdef01234567
+case "$*" in
+  *"auth status"*) exit 0 ;;
+  *nameWithOwner*) printf 'AJ-505/selftest-fake\n' ;;
+  *"contents/.github/workflows/agent-command.yml"*) cat "$CI_TEST_B64" ;;
+  *".default_branch"*) printf 'main\n' ;;
+  *"git/ref/heads/main"*) printf '%s\n' "$sha" ;;
+  *"git/blobs"*|*"git/trees"*|*"git/commits"*) printf '{"sha":"%s"}\n' "$sha" ;;
+  *"pr list"*) exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$UPD_STUB/gh"
+make_repo "$UPD_REPO"
+rm -f "$UPD_LOG"
+out="$(cd "$UPD_REPO" && PATH="$UPD_STUB:$PATH" CI_TEST_GH_LOG="$UPD_LOG" CI_TEST_B64="$UPD_B64" "$CI_SCRIPT" install 2>&1)"
+if grep -q "up to date" <<< "$out" && ! grep -q "git/blobs" "$UPD_LOG"; then
+  pass "install leaves an identical workflow alone"
+else
+  fail "install rewrote an identical workflow: $out $(cat "$UPD_LOG")"
+fi
+
+# classify
+for c in 'pnpm typecheck' 'ls & cargo build' 'echo $(cargo build)' 'echo `cargo build`' \
+  'find . -exec pnpm build \;' 'git -c alias.x="!pnpm build" x' 'git bisect run pnpm build' \
+  'opencode run "pnpm build"'; do
+  verdict="$("$CI_SCRIPT" classify "$c")"
+  case "$verdict" in
+    heavy*) pass "classify sends [$c] to ci" ;;
+    *) fail "classify kept [$c] local: $verdict" ;;
+  esac
+done
+for c in 'ls -la' 'rg "foo|bar" src' "rg 'a|b'" "awk '{print \$1}'" 'git status' 'nice -n 5 rg TODO src'; do
+  verdict="$("$CI_SCRIPT" classify "$c")"
+  if [ "$verdict" = "light" ]; then
+    pass "classify keeps [$c] local"
+  else
+    fail "classify sent [$c] to ci: $verdict"
+  fi
+done
+
+TRUST_DIR="$TEST_ROOT/trust"
+mkdir -p "$TRUST_DIR"
+printf '*\n' > "$TRUST_DIR/.ci-allow"
+verdict="$(cd "$TRUST_DIR" && "$CI_SCRIPT" classify 'cargo build' 2>/dev/null)"
+if [ "$verdict" = "light" ]; then
+  fail "a wildcard .ci-allow disabled the policy"
+else
+  pass "a wildcard .ci-allow is ignored"
+fi
 
 if [ "$FAILED" -eq 1 ]; then
   echo "SELFTEST: FAILED"

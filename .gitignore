@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+build/
+target/
+*.log
+.DS_Store
+*.swp
