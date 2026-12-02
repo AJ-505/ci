@@ -39,12 +39,13 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 360
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Mask secrets
         shell: bash
@@ -61,10 +62,18 @@ jobs:
               line="${line%$'\r'}"
               case "$line" in '#'*) continue ;; esac
               case "$line" in *=*) ;; *) continue ;; esac
+              k="${line%%=*}"
               v="${line#*=}"
               v="${v%\"}"; v="${v#\"}"
               v="${v%\'}"; v="${v#\'}"
-              if [ "${#v}" -ge 8 ]; then mask "$v"; fi
+              case "${k^^}" in
+                *PASS*|*SECRET*|*TOKEN*|*KEY*|*CREDENTIAL*|*AUTH*)
+                  if [ "${#v}" -ge 8 ]; then mask "$v"; fi
+                  ;;
+              esac
+              case "$v" in
+                *://*:*@*) mask "$v" ;;
+              esac
             done < "$f"
           done
           (grep -rhoIE '(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})' . --exclude-dir=.git --exclude-dir=node_modules 2>/dev/null || true) | sort -u | while IFS= read -r v; do mask "$v"; done
@@ -99,8 +108,8 @@ jobs:
           version=""
           if [ -f .nvmrc ]; then version=$(tr -d ' \t\n\r' < .nvmrc); fi
           if [ -z "$version" ] && [ -f package.json ]; then
-            version=$(node -e "const p=require('./package.json');process.stdout.write(p.engines&&p.engines.node||'')" 2>/dev/null || true)
-            version=$(printf '%s' "$version" | sed 's/[^0-9.]//g')
+            raw=$(node -e "const p=require('./package.json');process.stdout.write(p.engines&&p.engines.node||'')" 2>/dev/null || true)
+            version=$(printf '%s' "$raw" | grep -oE '[0-9]+(\.[0-9]+){0,2}' | head -1 || true)
           fi
           if [ -z "$version" ]; then version="22"; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -125,7 +134,7 @@ jobs:
       - name: Set up node with pnpm cache
         if: steps.pm.outputs.name == 'pnpm'
         continue-on-error: true
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ steps.node.outputs.version }}
           cache: pnpm
@@ -133,26 +142,26 @@ jobs:
       - name: Set up node with npm cache
         if: steps.pm.outputs.name == 'npm'
         continue-on-error: true
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ steps.node.outputs.version }}
           cache: npm
 
       - name: Set up node
         if: steps.pm.outputs.name != 'pnpm' && steps.pm.outputs.name != 'npm'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ steps.node.outputs.version }}
 
       - name: Set up bun
         if: steps.pm.outputs.name == 'bun'
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
 
       - name: Cache bun packages
         if: steps.pm.outputs.name == 'bun'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-bun-${{ hashFiles(steps.pm.outputs.lock) }}
@@ -161,15 +170,14 @@ jobs:
       - name: Install dependencies
         if: inputs.deps != 'none'
         shell: bash
-        continue-on-error: true
         run: |
           set -uo pipefail
           name="${{ steps.pm.outputs.name }}"
           case "$name" in
-            pnpm) pnpm install --frozen-lockfile ;;
-            bun) bun install --frozen-lockfile ;;
-            yarn) yarn install --frozen-lockfile ;;
-            npm) npm ci || npm install ;;
+            pnpm) if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi ;;
+            bun) if [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile; else bun install; fi ;;
+            yarn) if [ -f .yarnrc.yml ]; then yarn install --immutable; elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; else yarn install; fi ;;
+            npm) if [ -f package-lock.json ]; then npm ci; else npm install; fi ;;
             none) echo "no package manager detected" ;;
           esac
 
@@ -214,7 +222,7 @@ jobs:
 
       - name: Upload artifact
         if: ${{ !cancelled() && inputs.artifact != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ci-artifact
           path: ${{ inputs.artifact }}

@@ -4,7 +4,7 @@ set -euo pipefail
 CI_HOME="$(cd "$(dirname "$0")" && pwd)"
 WORKFLOW_FILE="$CI_HOME/.github/workflows/agent-command.yml"
 WORKFLOW_PATH=".github/workflows/agent-command.yml"
-OWNER="AJ-505"
+OWNER="${CI_ROLLOUT_OWNER:-}"
 
 die() {
   printf '%s\n' "$*" >&2
@@ -18,10 +18,13 @@ rollout.sh: one-time maintenance for the agent-command workflow across repos.
   rollout.sh deploy         update the workflow on every non-fork repo that has it
   rollout.sh cleanup-tags   delete every leftover ci-agent-* tag on every repo
   rollout.sh alerts         list secret scanning alerts on every repo
+
+Set CI_ROLLOUT_OWNER to the account or organization to scan.
 USAGE
 }
 
 list_repos() {
+  [ -n "$OWNER" ] || die "set CI_ROLLOUT_OWNER to the account or organization to scan"
   gh repo list "$OWNER" --limit 300 --json nameWithOwner,isFork --jq '.[] | select(.isFork == false) | .nameWithOwner'
 }
 

@@ -93,9 +93,3 @@ git
 
 # GitHub CLI. Read only or cheap writes. Never heavy.
 gh
-
-# Agent harnesses
-opencode
-t3
-codex
-claude
