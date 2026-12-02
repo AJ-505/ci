@@ -5,7 +5,7 @@
 ## Commands
 
 **Light command**:
-A command that can run on the machine. It reads files, searches, or does git plumbing.
+A command that is cheap on the machine. It reads files, searches, or does git plumbing. A few light commands can write a file. The list is a memory policy, not a read-only guarantee.
 _Example_: `ls -la`, `rg TODO src`, `git status`.
 _Avoid_: local command, safe command
 
@@ -42,7 +42,7 @@ The files in your checkout as they are now, with edits that you did not commit a
 _Example_: You edit `src/app.ts` and do not commit it. The edit is in the working tree.
 
 **Snapshot**:
-A git commit that `ci run` makes from the working tree, so that the runner sees the same files as you. Its parent is your HEAD. Your branch, index and files do not change.
+A git commit that `ci run` makes from the working tree, so that the runner sees the same files as you. Its parent is your HEAD. Your branch, index and files do not change. The push sends the snapshot and every ancestor commit that `origin` does not have.
 _Example_: The commit `ci: agent snapshot 2026-11-06T16:12:48+01:00` that holds your edit to `src/app.ts`.
 _Avoid_: copy, upload, bundle
 
@@ -73,9 +73,16 @@ _Example_: You close the terminal while a run is in progress. The tag stays.
 ## The secret gate
 
 **Secret gate**:
-The scan that `ci run` does on the snapshot before the push. If it finds a secret, nothing goes to GitHub.
-_Example_: `refusing to push: the tree that would ship to the runner contains secrets`.
+The scan that `ci run` does before the push. It reads the exact tree at the snapshot and every commit in the range that the push would send. It also scans the command string, because the runner puts the command in the log. If it finds a secret, nothing goes to GitHub.
+_Example_: `refusing to push: the tree or history that would ship to the runner contains secrets`.
 _Avoid_: secret check, leak check
+
+**History scan**:
+The part of the secret gate that reads every commit between `origin/<default branch>` and the snapshot. A tag push sends those commits, so a secret in one of them would reach GitHub.
+_Example_: You commit a token, delete it in the next commit, and run `ci`. The gate still sees the token in the first commit and refuses to push.
+
+**Command scan**:
+The part of the secret gate that reads the command string before dispatch. The runner echoes the command into the log, and on a public repository anyone can read that log.
 
 **Secret rule**:
 One pattern that the secret gate looks for, with a short name.
@@ -90,8 +97,8 @@ A URL that has a user name and password in it. The gate rejects it unless the ho
 _Example_: `postgres://admin:hunter22@db.example.com/app` is rejected. `postgres://postgres:postgres@localhost/app` is accepted.
 
 **Masking**:
-Telling GitHub to show `***` in the run log for a value. The runner workflow masks values from `.env` files and values that look like tokens.
-_Example_: A `.env` line `NODE_ENV=production` makes every `production` in the log show as `***`.
+Telling GitHub to show `***` in the run log for a value. The runner workflow masks values whose key looks secret, credentialed URLs, and values that look like tokens. It leaves ordinary values readable.
+_Example_: A `.env` line `API_KEY=abc...` makes that value show as `***`. `NODE_ENV=production` stays readable.
 _Read_: [Masking a value in a log](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands#masking-a-value-in-a-log)
 
 ## The GitHub side
@@ -117,11 +124,6 @@ The GitHub event that starts one named workflow on request, with inputs that the
 _Example_: `gh workflow run agent-command --ref refs/tags/ci-agent-... -f cmd_b64=cG5wbSBidWlsZA==`.
 _Read_: [The workflow_dispatch event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch), [Create a workflow dispatch event (REST)](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
 
-**repository_dispatch**:
-A different GitHub event that starts every workflow in the repo that listens for a given event type. It always uses the default branch and carries free JSON data. `ci run` sends it when GitHub refuses the workflow_dispatch, but it starts a run only if the runner workflow listens for it.
-_Example_: `gh api -X POST repos/OWNER/REPO/dispatches -F event_type=agent-command -F 'client_payload[cmd_b64]=...'`.
-_Read_: [The repository_dispatch event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#repository_dispatch), [Create a repository dispatch event (REST)](https://docs.github.com/en/rest/repos/repos#create-a-repository-dispatch-event)
-
 **Input**:
 A named value that a dispatch gives to the runner workflow.
 _Example_: `cmd_b64` (the command in base64), `label`, `deps`, `timeout`, `artifact`.
@@ -139,7 +141,7 @@ A unique name that `ci run` puts in the run title, so that it can find its run i
 _Example_: The run title `ci: agent-210128-242761`.
 
 **Dispatch reply**:
-What GitHub sends back when it accepts a dispatch. By default it is empty (HTTP 204). With `return_run_details: true`, it contains the run ID and URL (HTTP 200).
+What GitHub sends back when it accepts a dispatch. By default it is empty (HTTP 204). With `return_run_details: true`, it contains the run ID and URL (HTTP 200). `ci run` asks for the details so that it does not have to search for its run.
 _Example_: `{"workflow_run_id": 45254999294, "html_url": "https://github.com/.../runs/45254999294"}`.
 _Read_: [Workflow dispatch API now returns run IDs](https://github.blog/changelog/2026-02-19-workflow-dispatch-api-now-returns-run-ids)
 
@@ -161,14 +163,14 @@ _Read_: [Billing for GitHub Actions](https://docs.github.com/en/billing/concepts
 ## Maintenance
 
 **Install**:
-Putting the runner workflow on the default branch of a repo. By default `ci install` opens a pull request. With `--direct`, it pushes to the default branch.
-_Example_: `ci install --repo AJ-505/portfolio --direct`.
+Putting the runner workflow on the default branch of a repo. By default `ci install` opens a pull request. With `--direct`, it pushes to the default branch. It replaces an old copy, so it is also the update command.
+_Example_: `ci install --repo OWNER/NAME --direct`.
 
 **Rollout**:
-Updating the runner workflow on every repo that already has it, with `rollout.sh deploy`.
+Updating the runner workflow on every repo that already has it, with `rollout.sh deploy`. Set `CI_ROLLOUT_OWNER` to the account or organization to scan.
 
 **Stale workflow**:
-A runner workflow that is older than the `ci` script, so it does not declare every input that `ci run` sends. GitHub then refuses the dispatch.
+A runner workflow that is older than the `ci` script, so it does not declare every input that `ci run` sends. GitHub then refuses the dispatch. `ci install` replaces it.
 _Example_: `HTTP 422: Unexpected inputs provided: ["artifact"]`.
 
 ## Git terms used above
@@ -178,6 +180,6 @@ A name that points at one commit and does not move, unlike a branch.
 _Read_: [Git Basics: Tagging](https://git-scm.com/book/en/v2/Git-Basics-Tagging)
 
 **export-ignore**:
-A `.gitattributes` setting that tells `git archive` to leave a file out. It does not change what `git push` sends.
+A `.gitattributes` setting that tells `git archive` to leave a file out. It does not change what `git push` sends, and it does not hide a file from the secret gate, because the gate reads the tree with `git grep`.
 _Example_: `secret.txt export-ignore`.
 _Read_: [gitattributes: export-ignore](https://git-scm.com/docs/gitattributes#_export_ignore)

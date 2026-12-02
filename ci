@@ -3,6 +3,11 @@
 # The classifier decides. Anything not on the light allowlist goes to CI.
 set -euo pipefail
 
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+  printf 'ci: needs bash 4 or later. this shell is %s. on macOS: brew install bash\n' "${BASH_VERSION:-unknown}" >&2
+  exit 1
+fi
+
 CI_SELF="${BASH_SOURCE[0]}"
 while [ -L "$CI_SELF" ]; do
   CI_DIR="$(cd -P "$(dirname "$CI_SELF")" && pwd)"
@@ -42,6 +47,10 @@ SECRET_RULES=(
   'google-api-key	AIza[0-9A-Za-z_-]{35}'
   'gitlab-pat	glpat-[A-Za-z0-9_-]{20,}'
   'credentialed-url	(postgres|postgresql|mysql|mongodb(\+srv)?|redis|rediss|amqps?|libsql|https?)://[^/[:space:]@]+:[^@[:space:]/]{3,}@'
+  'stripe-key	(sk|rk)_(live|test)_[A-Za-z0-9]{20,}'
+  'sendgrid-key	SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}'
+  'slack-webhook	https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]+'
+  'discord-webhook	https://(discord|discordapp)\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+'
 )
 
 is_placeholder_value() {
@@ -52,12 +61,51 @@ is_placeholder_value() {
   return 1
 }
 
-secret_finding() {
-  printf 'ci: SECRET %s: %s\n' "$1" "$2" >&2
+# Long, mixed-case, digit-bearing values are worth a look. Paths, options and
+# values whose key names an identifier are not. Explicit token rules cover the
+# well known formats, so this backstop can stay strict.
+high_entropy_value() {
+  local value="$1" key="$2"
+  [ "${#value}" -ge 40 ] || return 1
+  [[ "$value" =~ ^[A-Za-z0-9+/=_:@.-]+$ ]] || return 1
+  [[ "$value" =~ [0-9] ]] || return 1
+  [[ "$value" =~ [A-Z] ]] || return 1
+  [[ "$value" =~ [a-z] ]] || return 1
+  case "$value" in
+    /*|-*) return 1 ;;
+  esac
+  case "${key^^}" in
+    *PATH*|*DIR*|*HOME*|*VERSION*|*COMMIT*|*SHA*|*HASH*|*REV*) return 1 ;;
+  esac
+  return 0
 }
 
-scan_env_file() {
-  local file="$1" rel="$2" line key value lineno=0 flagged=0
+FINDINGS_FILE=""
+
+finding() {
+  printf '%s\t%s\n' "$1" "$2" >> "$FINDINGS_FILE"
+}
+
+open_findings() {
+  FINDINGS_FILE="$(mktemp "${TMPDIR:-/tmp}/ci-findings.XXXXXX")"
+}
+
+# A scan can cover several commits. Findings go to a file, then print once.
+print_findings() {
+  local found=0
+  if [ -s "$FINDINGS_FILE" ]; then
+    found=1
+    sort -u "$FINDINGS_FILE" | while IFS=$'\t' read -r where what; do
+      printf 'ci: SECRET %s: %s\n' "$where" "$what" >&2
+    done
+  fi
+  rm -f "$FINDINGS_FILE"
+  FINDINGS_FILE=""
+  return "$found"
+}
+
+scan_env_contents() {
+  local rel="$1" line key value lineno=0
   while IFS= read -r line || [ -n "$line" ]; do
     lineno=$((lineno + 1))
     line="${line%$'\r'}"
@@ -71,8 +119,7 @@ scan_env_file() {
     case "${key^^}" in
       *PASS*|*SECRET*|*TOKEN*|*KEY*|*CREDENTIAL*|*AUTH*)
         if [ "${#value}" -ge 8 ]; then
-          secret_finding "$rel:$lineno" "secret-looking value for ${key}"
-          flagged=1
+          finding "$rel:$lineno" "secret-looking value for ${key}"
         fi
         continue
         ;;
@@ -80,89 +127,159 @@ scan_env_file() {
     if [[ "$value" == *"://"* ]]; then
       if [[ "$value" =~ (postgres|postgresql|mysql|mongodb|redis|rediss|amqps?|libsql|https?)://[^/[:space:]@]+:[^@[:space:]/]{3,}@ ]] \
         && ! [[ "$value" =~ @(localhost|127\.0\.0\.1|host\.docker\.internal) ]]; then
-        secret_finding "$rel:$lineno" "credentialed URL for ${key}"
-        flagged=1
+        finding "$rel:$lineno" "credentialed URL for ${key}"
       fi
       continue
     fi
-    if [ "${#value}" -ge 24 ] && [[ "$value" =~ ^[A-Za-z0-9+/=_:@.-]+$ ]] && [[ "$value" =~ [0-9] ]]; then
-      secret_finding "$rel:$lineno" "high-entropy value for ${key}"
-      flagged=1
+    if high_entropy_value "$value" "$key"; then
+      finding "$rel:$lineno" "high-entropy value for ${key}"
     fi
-  done < "$file"
-  [ "$flagged" -eq 0 ]
+  done
+}
+
+name_finding() {
+  local base="$1" rel="$2"
+  case "$base" in
+    *.pem|*.p12|*.pfx|*.jks|*.keystore|*.kdbx|*.ppk|id_rsa*|id_ecdsa*|id_ed25519*|id_dsa*)
+      finding "$rel" "private key or keystore file"; return 0 ;;
+    credentials.json|client_secret*.json|*service-account*.json|*service_account*.json)
+      finding "$rel" "cloud credentials file"; return 0 ;;
+    .netrc)
+      finding "$rel" "netrc credentials file"; return 0 ;;
+  esac
+  return 1
+}
+
+is_env_file() {
+  case "$1" in
+    .env|.env.*)
+      case "$1" in *.example|*.sample|*.template|*.defaults) return 1 ;; esac
+      return 0
+      ;;
+  esac
+  return 1
 }
 
 scan_dir_for_secrets() {
-  local dir="${1:?scan_dir_for_secrets <dir>}" file rel base rule id pat
-  local found=0
+  local dir="${1:?scan_dir_for_secrets <dir>}" file rel base rule id pat hit
   while IFS= read -r -d '' file; do
     rel="${file#"$dir"/}"
     base="$(basename "$file")"
+    if is_env_file "$base"; then
+      scan_env_contents "$rel" < "$file"
+      continue
+    fi
+    name_finding "$base" "$rel" && continue
     case "$base" in
-      .env|.env.*)
-        case "$base" in
-          *.example|*.sample|*.template|*.defaults) continue ;;
-        esac
-        if ! scan_env_file "$file" "$rel"; then found=1; fi
-        continue
-        ;;
-      *.pem|*.p12|*.pfx|*.jks|*.keystore|*.kdbx|*.ppk|id_rsa*|id_ecdsa*|id_ed25519*|id_dsa*)
-        secret_finding "$rel" "private key or keystore file"
-        found=1
-        continue
-        ;;
-      credentials.json|client_secret*.json|*service-account*.json|*service_account*.json)
-        secret_finding "$rel" "cloud credentials file"
-        found=1
-        continue
-        ;;
-      .netrc)
-        secret_finding "$rel" "netrc credentials file"
-        found=1
-        continue
-        ;;
       .npmrc|.pypirc)
         if grep -qE '_authToken|_password|^password' "$file" 2>/dev/null; then
-          secret_finding "$rel" "registry credentials"
-          found=1
+          finding "$rel" "registry credentials"
         fi
-        continue
         ;;
     esac
-  done < <(find "$dir" -type f -print0 2>/dev/null)
+  done < <(find "$dir" -name .git -prune -o -type f -print0 2>/dev/null)
 
   for rule in "${SECRET_RULES[@]}"; do
     id="${rule%%$'\t'*}"
     pat="${rule#*$'\t'}"
     while IFS= read -r hit; do
       [ -n "$hit" ] || continue
-      secret_finding "$hit" "${id}"
-      found=1
-    done < <(grep -rInE "$pat" "$dir" 2>/dev/null \
-      | case "$id" in
-          credentialed-url) grep -vE '@(localhost|127\.0\.0\.1|host\.docker\.internal)' ;;
-          *) cat ;;
-        esac \
-      | sed -e "s|^$dir/||" -e 's/:[0-9]*:.*//' )
+      finding "${hit#"$dir"/}" "$id"
+    done < <(grep -rIlE -e "$pat" "$dir" --exclude-dir=.git 2>/dev/null \
+      | {
+          if [ "$id" = "credentialed-url" ]; then
+            while IFS= read -r f; do
+              grep -E -e "$pat" "$f" 2>/dev/null \
+                | grep -vE '@(localhost|127\.0\.0\.1|host\.docker\.internal)' >/dev/null \
+                && printf '%s\n' "$f"
+            done
+          else
+            cat
+          fi
+        })
   done
-  [ "$found" -eq 0 ]
 }
 
+# Scans the exact blobs at a ref. git grep reads the tree as git stores it, so
+# export-ignore attributes cannot hide a file from the gate.
+scan_tree_for_secrets() {
+  local ref="$1" path base rule id pat hit rel content
+  while IFS= read -r -d '' path; do
+    base="${path##*/}"
+    if is_env_file "$base"; then
+      git show "${ref}:${path}" 2>/dev/null | scan_env_contents "$path"
+      continue
+    fi
+    name_finding "$base" "$path" && continue
+    case "$base" in
+      .npmrc|.pypirc)
+        if grep -qE '_authToken|_password|^password' <<< "$(git show "${ref}:${path}" 2>/dev/null || true)"; then
+          finding "$path" "registry credentials"
+        fi
+        ;;
+    esac
+  done < <(git ls-tree -r -z --name-only "$ref" 2>/dev/null)
+
+  for rule in "${SECRET_RULES[@]}"; do
+    id="${rule%%$'\t'*}"
+    pat="${rule#*$'\t'}"
+    while IFS= read -r -d '' hit; do
+      [ -n "$hit" ] || continue
+      rel="${hit#*:}"
+      if [ "$id" = "credentialed-url" ]; then
+        content="$(git show "${ref}:${rel}" 2>/dev/null || true)"
+        grep -E -e "$pat" <<< "$content" \
+          | grep -vE '@(localhost|127\.0\.0\.1|host\.docker\.internal)' >/dev/null \
+          || continue
+      fi
+      finding "$rel" "$id"
+    done < <(git grep -I -l -z -E -e "$pat" "$ref" -- 2>/dev/null || true)
+  done
+}
+
+scan_text_for_secrets() {
+  local label="$1" text="$2" rule id pat
+  open_findings
+  for rule in "${SECRET_RULES[@]}"; do
+    id="${rule%%$'\t'*}"
+    pat="${rule#*$'\t'}"
+    if [ "$id" = "credentialed-url" ]; then
+      grep -E -e "$pat" <<< "$text" \
+        | grep -vE '@(localhost|127\.0\.0\.1|host\.docker\.internal)' >/dev/null \
+        || continue
+    else
+      grep -qE -e "$pat" <<< "$text" || continue
+    fi
+    finding "$label" "$id"
+  done
+  print_findings
+}
+
+# The push sends every commit that origin does not have yet, not only the
+# snapshot tree. Scan each commit in the range so a secret in unpushed history
+# cannot ride along.
 verify_ref_tree() {
-  local ref="$1"
-  local tmp
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/ci-scan.XXXXXX")"
-  if ! git archive --format=tar "$ref" 2>/dev/null | tar -xf - -C "$tmp" 2>/dev/null; then
-    rm -rf "$tmp"
-    die "could not unpack the tree of ${ref} for the secret scan"
+  local ref="${1:?verify_ref_tree <ref> [base]}" base="${2:-}" commits commit
+  git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null \
+    || die "not a git ref: ${ref}"
+  open_findings
+  if [ -n "$base" ] && git rev-parse --verify --quiet "${base}^{commit}" >/dev/null; then
+    commits="$(git rev-list "${base}..${ref}" 2>/dev/null || true)"
+    if [ -n "$commits" ]; then
+      while IFS= read -r commit; do
+        [ -n "$commit" ] || continue
+        scan_tree_for_secrets "$commit"
+      done <<< "$commits"
+    else
+      scan_tree_for_secrets "$ref"
+    fi
+  else
+    scan_tree_for_secrets "$ref"
   fi
-  if ! scan_dir_for_secrets "$tmp"; then
-    rm -rf "$tmp"
-    die "refusing to push: the tree that would ship to the runner contains secrets (listed above).
-nothing was pushed. ignore the files with .gitignore, remove them, or replace the values with placeholders, then run again."
+  if print_findings; then
+    return 0
   fi
-  rm -rf "$tmp"
+  return 1
 }
 
 load_allowlist() {
@@ -175,6 +292,10 @@ load_allowlist() {
       line="${line#"${line%%[![:space:]]*}"}"
       line="${line%"${line##*[![:space:]]}"}"
       [ -n "$line" ] || continue
+      if [ "$line" = "*" ]; then
+        printf 'ci: ignoring the wildcard allowlist line in %s\n' "$file" >&2
+        continue
+      fi
       LIGHT_PATTERNS+=("$line")
     done < "$file"
   done
@@ -206,9 +327,14 @@ strip_wrappers() {
         ;;
       time|nice|ionice)
         words=("${words[@]:1}")
-        if [ "${#words[@]}" -gt 0 ] && [[ "${words[0]}" == -* || "${words[0]}" =~ ^[0-9] ]]; then
-          words=("${words[@]:1}")
-        fi
+        case "${words[0]:-}" in
+          -n|-c)
+            words=("${words[@]:2}")
+            ;;
+          -[0-9]*|[0-9]*|-*)
+            words=("${words[@]:1}")
+            ;;
+        esac
         ;;
       timeout)
         words=("${words[@]:1}")
@@ -248,11 +374,41 @@ classify_head() {
           printf 'heavy: git %s rewrites the object store\n' "$sub"
           return 0
           ;;
+        -c)
+          printf 'heavy: git -c can define an alias that runs a command\n'
+          return 0
+          ;;
+        bisect)
+          if [ "${rest[1]:-}" = "run" ]; then
+            printf 'heavy: git bisect run executes a command\n'
+            return 0
+          fi
+          ;;
+        submodule)
+          if [ "${rest[1]:-}" = "foreach" ]; then
+            printf 'heavy: git submodule foreach executes a command\n'
+            return 0
+          fi
+          ;;
+      esac
+      case " ${rest[*]} " in
+        *' --exec '*)
+          printf 'heavy: git --exec runs a command\n'
+          return 0
+          ;;
       esac
       return 0
       ;;
     gh)
       return 0
+      ;;
+    find)
+      case " ${rest[*]} " in
+        *' -exec '*|*' -execdir '*|*' -ok '*|*' -okdir '*)
+          printf 'heavy: find -exec runs a command\n'
+          return 0
+          ;;
+      esac
       ;;
     npm|pnpm|yarn|bun|bunx|npx|deno)
       if is_version_only "${rest[@]}"; then
@@ -285,7 +441,7 @@ classify_head() {
 
 # Splits a command into segments on shell separators.
 split_segments() {
-  printf '%s\n' "$1" | sed -e 's/&&/\n/g' -e 's/||/\n/g' -e 's/;/\n/g' -e 's/|/\n/g'
+  printf '%s\n' "$1" | sed -e 's/&&/\n/g' -e 's/||/\n/g' -e 's/;/\n/g' -e 's/|/\n/g' -e 's/&/\n/g'
 }
 
 # Echoes light, or heavy with a reason.
@@ -293,6 +449,12 @@ classify_command() {
   local command="$1"
   local segment
   local verdict
+  local sanitized
+  sanitized="$(printf '%s' "$command" | sed -E "s/'[^']*'//g; s/\"[^\"]*\"//g")"
+  if [[ "$sanitized" == *'$('* || "$sanitized" == *'`'* ]]; then
+    printf 'heavy: the command runs a nested command\n'
+    return 0
+  fi
   while IFS= read -r segment; do
     segment="${segment#"${segment%%[![:space:]]*}"}"
     segment="${segment%"${segment##*[![:space:]]}"}"
@@ -308,7 +470,7 @@ classify_command() {
       printf '%s\n' "$verdict"
       return 0
     fi
-  done < <(split_segments "$command")
+  done < <(split_segments "$sanitized")
   printf 'light\n'
 }
 
@@ -347,12 +509,19 @@ require_repo() {
   git rev-parse --show-toplevel >/dev/null 2>&1 || die "not inside a git repository"
   git rev-parse --verify HEAD >/dev/null 2>&1 || die "this repository has no commit yet. make one first."
   command -v gh >/dev/null 2>&1 || die "gh is not installed"
+  command -v jq >/dev/null 2>&1 || die "jq is not installed"
+  command -v timeout >/dev/null 2>&1 || die "timeout is not installed (GNU coreutils)"
   gh auth status >/dev/null 2>&1 || die "gh is not authenticated. run: gh auth login"
 }
 
 workflow_installed() {
   local slug="$1" branch="$2"
   gh api "repos/${slug}/contents/${WORKFLOW_PATH}?ref=${branch}" >/dev/null 2>&1
+}
+
+workflow_content() {
+  local slug="$1" branch="$2"
+  gh api "repos/${slug}/contents/${WORKFLOW_PATH}?ref=${branch}" --jq .content 2>/dev/null | base64 -d || true
 }
 
 # Builds a commit that holds the current working tree without touching the
@@ -414,13 +583,24 @@ download_artifact() {
   local slug="$1" run_id="$2" out_dir="$3"
   local dest="${out_dir:-${CACHE_DIR}/artifacts/${run_id}}"
   mkdir -p "$dest"
-  gh run download "$run_id" --repo "$slug" --dir "$dest" >/dev/null \
+  gh run download "$run_id" --repo "$slug" -n ci-artifact --dir "$dest" >/dev/null \
     || die "could not download the artifact of run ${run_id}"
   info "ci: artifact saved to ${dest}"
 }
 
+# Joins argv so the runner sees the same arguments. A single argument is a
+# shell string and goes as is. Several arguments are quoted one by one.
+join_quoted() {
+  local out="" arg
+  for arg in "$@"; do
+    out+="$(printf '%q' "$arg") "
+  done
+  printf '%s' "${out% }"
+}
+
 cmd_run() {
   local command=""
+  local -a cmd_args=()
   local deps="auto"
   local timeout_minutes="30"
   local committed=0
@@ -476,7 +656,7 @@ cmd_run() {
         ;;
       --)
         shift
-        command="$*"
+        cmd_args=("$@")
         break
         ;;
       -*)
@@ -484,26 +664,43 @@ cmd_run() {
         die "unknown option: $1"
         ;;
       *)
-        if [ -n "$command" ]; then
-          command="$command $1"
-        else
-          command="$1"
-        fi
+        cmd_args+=("$1")
         shift
         ;;
     esac
   done
 
-  if [ -z "$command" ]; then
+  if [ "${#cmd_args[@]}" -eq 0 ]; then
     usage >&2
     exit 1
   fi
+  if [ "${#cmd_args[@]}" -eq 1 ]; then
+    command="${cmd_args[0]}"
+  else
+    command="$(join_quoted "${cmd_args[@]}")"
+  fi
+
+  case "$timeout_minutes" in
+    ''|*[!0-9]*|0?*) die "--timeout needs a whole number of minutes" ;;
+  esac
+  if [ "$timeout_minutes" -lt 1 ] || [ "$timeout_minutes" -gt 350 ]; then
+    die "--timeout must be between 1 and 350 minutes"
+  fi
+  case "$deps" in
+    auto|install|none) ;;
+    *) die "--deps must be auto, install or none" ;;
+  esac
 
   if [ -n "$out_dir" ] && [ -z "$artifact" ]; then
     die "--out needs --artifact"
   fi
   if [ -n "$out_dir" ] && [ -n "$(ls -A "$out_dir" 2>/dev/null)" ]; then
     die "--out ${out_dir} is not empty. pick a new directory."
+  fi
+
+  if ! scan_text_for_secrets "the command" "$command"; then
+    die "refusing to dispatch: the command contains a secret (listed above).
+the runner echoes the command into the log, and anyone who can read the repository can read that log."
   fi
 
   require_repo
@@ -517,7 +714,8 @@ cmd_run() {
     die "the ${WORKFLOW_NAME} workflow is not on ${branch} of ${slug}. run: ci install"
   fi
 
-  git fetch --quiet origin "${branch}:refs/remotes/origin/${branch}" 2>/dev/null || true
+  git fetch --quiet origin "${branch}:refs/remotes/origin/${branch}" 2>/dev/null \
+    || die "could not fetch ${branch} from origin. the secret gate needs it to know what the push would send."
   local ref
   local started
   started="$(date +%s)"
@@ -527,7 +725,11 @@ cmd_run() {
     guard_bulk
     ref="$(snapshot_commit "origin/${branch}")"
   fi
-  verify_ref_tree "$ref"
+  if ! verify_ref_tree "$ref" "origin/${branch}"; then
+    die "refusing to push: the tree or history that would ship to the runner contains secrets (listed above).
+nothing was pushed. ignore the files with .gitignore, remove them, or replace the values with placeholders, then run again.
+if a secret is in an unpushed commit, rewrite that commit before you run ci again."
+  fi
   local snapshot_done
   snapshot_done="$(date +%s)"
 
@@ -546,64 +748,85 @@ cmd_run() {
   encoded="$(printf '%s' "$command" | base64 | tr -d '\n')"
   label="agent-$(date +%H%M%S)-$$"
 
-  # Some repositories refuse workflow_dispatch with a misleading
-  # "Actions has been disabled" 422 while repository_dispatch still works.
-  # The workflow reads the same inputs from client_payload, plus the tag ref.
-  if ! gh workflow run "$WORKFLOW_NAME" \
-      --repo "$slug" \
-      --ref "refs/tags/${remote_tag}" \
-      -f "cmd_b64=${encoded}" \
-      -f "label=${label}" \
-      -f "deps=${deps}" \
-      -f "timeout=${timeout_minutes}" \
-      -f "artifact=${artifact}" >/dev/null 2>&1; then
-    gh api -X POST "repos/${slug}/dispatches" \
-      -F "event_type=agent-command" \
-      -F "client_payload[cmd_b64]=${encoded}" \
-      -F "client_payload[label]=${label}" \
-      -F "client_payload[deps]=${deps}" \
-      -F "client_payload[timeout]=${timeout_minutes}" \
-      -F "client_payload[artifact]=${artifact}" \
-      -F "client_payload[ref]=refs/tags/${remote_tag}" >/dev/null \
-      || die "could not dispatch the workflow"
-  fi
+  local dispatch_json
+  dispatch_json="$(jq -n \
+    --arg ref "refs/tags/${remote_tag}" \
+    --arg cmd "$encoded" \
+    --arg label "$label" \
+    --arg deps "$deps" \
+    --arg artifact "$artifact" \
+    --arg timeout "$timeout_minutes" \
+    '{ref: $ref, return_run_details: true,
+      inputs: {cmd_b64: $cmd, label: $label, deps: $deps, timeout: $timeout, artifact: $artifact}}')"
 
-  local run_id=""
-  local attempt=0
-  while [ "$attempt" -lt 40 ]; do
-    run_id="$(gh run list --repo "$slug" --workflow "$WORKFLOW_NAME" --limit 30 \
-      --json databaseId,displayTitle,status 2>/dev/null \
-      | jq -r --arg title "ci: ${label}" '.[] | select(.displayTitle == $title) | .databaseId' \
-      | head -1)"
-    [ -n "$run_id" ] && break
-    attempt=$((attempt + 1))
-    sleep 2
-  done
-  [ -n "$run_id" ] || die "the workflow run for ${label} never appeared"
+  local run_id="" url="" dispatch_out
+  dispatch_out="$(gh_send POST "repos/${slug}/actions/workflows/${WORKFLOW_NAME}.yml/dispatches" "$dispatch_json")" \
+    || die "could not dispatch the workflow on ${slug}"
+  run_id="$(jq -r '.workflow_run_id // empty' <<< "$dispatch_out" 2>/dev/null || true)"
+  url="$(jq -r '.html_url // empty' <<< "$dispatch_out" 2>/dev/null || true)"
+
+  if [ -z "$run_id" ]; then
+    local attempt=0
+    while [ "$attempt" -lt 30 ]; do
+      run_id="$(timeout 60 gh run list --repo "$slug" --workflow "$WORKFLOW_NAME" --limit 50 \
+        --json databaseId,displayTitle,status 2>/dev/null \
+        | jq -r --arg title "ci: ${label}" '.[] | select(.displayTitle == $title) | .databaseId' \
+        | head -1)"
+      [ -n "$run_id" ] && break
+      attempt=$((attempt + 1))
+      sleep 2
+    done
+  fi
+  if [ -z "$run_id" ]; then
+    CI_CLEANUP_KEEP=1
+    die "the workflow run for ${label} never appeared. check https://github.com/${slug}/actions"
+  fi
   local dispatched
   dispatched="$(date +%s)"
-
-  local url
-  url="https://github.com/${slug}/actions/runs/${run_id}"
+  [ -n "$url" ] || url="https://github.com/${slug}/actions/runs/${run_id}"
   info "ci: dispatched ${label}"
   info "ci: run ${url}"
 
   local conclusion=""
+  local deadline
+  deadline=$(( $(date +%s) + timeout_minutes * 60 + 600 ))
   while true; do
-    conclusion="$(gh run view "$run_id" --repo "$slug" --json status,conclusion \
+    conclusion="$(timeout 60 gh run view "$run_id" --repo "$slug" --json status,conclusion \
       --jq '.status + " " + (.conclusion // "")' 2>/dev/null || echo "")"
     case "$conclusion" in
       completed*) break ;;
     esac
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      CI_CLEANUP_KEEP=1
+      die "the run ${url} did not finish in time. it is still on GitHub. keep the tag until it ends, then run ci cleanup."
+    fi
     sleep 5
   done
   local finished
   finished="$(date +%s)"
 
-  local log_file
+  local log_file log_zip
   mkdir -p "$CACHE_DIR"
   log_file="${CACHE_DIR}/${run_id}.log"
-  gh run view "$run_id" --repo "$slug" --log > "$log_file" 2>/dev/null || true
+  log_zip="${CACHE_DIR}/${run_id}.zip"
+  local got_log=0
+  if command -v unzip >/dev/null 2>&1; then
+    local log_attempt=0
+    while [ "$log_attempt" -lt 3 ]; do
+      if timeout 90 gh api "repos/${slug}/actions/runs/${run_id}/logs" > "$log_zip" 2>/dev/null \
+          && unzip -p "$log_zip" 0_run.txt > "$log_file" 2>/dev/null \
+          && [ -s "$log_file" ]; then
+        got_log=1
+        break
+      fi
+      log_attempt=$((log_attempt + 1))
+      sleep 3
+    done
+    rm -f "$log_zip"
+  fi
+  if [ "$got_log" -eq 0 ]; then
+    timeout 90 gh run view "$run_id" --repo "$slug" --log > "$log_file" 2>/dev/null || true
+  fi
 
   local extracted
   extracted="${CACHE_DIR}/${run_id}.out"
@@ -613,7 +836,8 @@ cmd_run() {
     capture { print }
   ' "$log_file" \
     | sed -E 's/\x1b\[[0-9;]*m//g' \
-    | sed -E 's/^[^\t]*\t[^\t]*\t[0-9TZ:.-]+ ?//' \
+    | sed -E 's/^[^\t]*\t[^\t]*\t//' \
+    | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z ?//' \
     > "$extracted"
 
   if [ -s "$extracted" ]; then
@@ -638,7 +862,7 @@ cmd_run() {
 
 gh_send() {
   local method="$1" path="$2" body="$3"
-  gh api --method "$method" "$path" --input - <<< "$body"
+  timeout 90 gh api --method "$method" "$path" --input - <<< "$body"
 }
 
 workflow_commit() {
@@ -706,8 +930,14 @@ cmd_install() {
   branch="$(gh api "repos/${slug}" --jq .default_branch)" || die "could not read ${slug}"
 
   if [ "$force" -eq 0 ] && workflow_installed "$slug" "$branch"; then
-    info "ci: ${WORKFLOW_PATH} is already on ${branch} of ${slug}"
-    return 0
+    local remote_hash local_hash
+    remote_hash="$(workflow_content "$slug" "$branch" | sha256sum | cut -d' ' -f1)"
+    local_hash="$(sha256sum "$WORKFLOW_FILE" | cut -d' ' -f1)"
+    if [ "$remote_hash" = "$local_hash" ]; then
+      info "ci: ${WORKFLOW_PATH} is up to date on ${branch} of ${slug}"
+      return 0
+    fi
+    info "ci: ${WORKFLOW_PATH} on ${branch} of ${slug} is out of date, updating it"
   fi
 
   local commit
@@ -727,11 +957,19 @@ cmd_install() {
 }
 
 cmd_scan() {
-  local target="${1:?usage: ci scan <path|git-ref>}"
+  [ "$#" -ge 1 ] || die "usage: ci scan <path|git-ref>"
+  local target="$1"
   if [ -d "$target" ]; then
-    scan_dir_for_secrets "$target" || die "secrets found in $target"
+    open_findings
+    scan_dir_for_secrets "$target"
+    if ! print_findings; then
+      die "secrets found in $target"
+    fi
+    info "ci: no secrets in $target"
   else
-    verify_ref_tree "$target"
+    if ! verify_ref_tree "$target"; then
+      die "secrets found in the tree of ${target}"
+    fi
     info "ci: no secrets in the tree of ${target}"
   fi
 }
@@ -740,12 +978,15 @@ cmd_doctor() {
   local problems=0
   info "ci: checking the setup"
   info "ci: secret gate on, every ci run is scanned before anything is pushed"
-  if command -v gh >/dev/null 2>&1; then
-    info "ci: gh present"
-  else
-    info "ci: gh missing"
-    problems=$((problems + 1))
-  fi
+  local tool
+  for tool in gh jq timeout; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      info "ci: ${tool} present"
+    else
+      info "ci: ${tool} missing"
+      problems=$((problems + 1))
+    fi
+  done
   if gh auth status >/dev/null 2>&1; then
     info "ci: gh authenticated"
   else
@@ -775,8 +1016,22 @@ cmd_doctor() {
   return "$problems"
 }
 
+cmd_version() {
+  local version="unknown"
+  if [ -f "$CI_HOME/VERSION" ]; then
+    version="$(cat "$CI_HOME/VERSION")"
+  fi
+  printf 'ci %s\n' "$version"
+}
+
 cmd_runs() {
   local limit="${1:-10}"
+  case "$limit" in
+    ''|*[!0-9]*) die "ci runs needs a whole number" ;;
+  esac
+  if [ "$limit" -lt 1 ] || [ "$limit" -gt 100 ]; then
+    die "ci runs N must be between 1 and 100"
+  fi
   require_repo
   local slug
   slug="$(repo_slug)"
@@ -786,12 +1041,30 @@ cmd_runs() {
 }
 
 cmd_cleanup() {
+  local all=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --all) all=1; shift ;;
+      *) die "usage: ci cleanup [--all]" ;;
+    esac
+  done
   require_repo
   local slug
   slug="$(repo_slug)"
-  local ref
+  local ref stamp epoch now
+  now="$(date +%s)"
   while IFS= read -r ref; do
     [ -n "$ref" ] || continue
+    if [ "$all" -eq 0 ]; then
+      stamp="${ref#refs/tags/ci-agent-}"
+      if [ "$stamp" != "$ref" ]; then
+        epoch="$(date -d "${stamp:0:8} ${stamp:9:2}:${stamp:11:2}:${stamp:13:2}" +%s 2>/dev/null || echo 0)"
+        if [ "$epoch" -gt 0 ] && [ $((now - epoch)) -lt 7200 ]; then
+          info "ci: keeping recent ${ref#refs/*/}"
+          continue
+        fi
+      fi
+    fi
     git push --quiet origin ":${ref}" >/dev/null 2>&1 </dev/null || true
     info "ci: removed ${ref#refs/*/}"
   done < <(git ls-remote origin 'refs/tags/ci-agent-*' 'refs/heads/ci/agent-*' 2>/dev/null | awk '{print $2}')
@@ -802,17 +1075,21 @@ usage() {
 ci: run heavy commands on a GitHub Actions runner.
 
   ci classify <command>          light or heavy, with the reason
-  ci run [--deps M] [--timeout N] [--committed] [--artifact PATH [--out DIR]] -- <command>
+  ci run [--deps auto|install|none] [--timeout N] [--committed] [--keep]
+         [--artifact PATH [--out DIR]] -- <command>
                                   run the command on a runner, print the output
                                   --artifact uploads PATH (a file or glob, on the runner)
                                   and saves it to DIR (default: the ci cache)
+                                  --keep leaves the snapshot tag on GitHub
   ci scan <path|git-ref>         scan a directory or a tree for secrets
   ci install [--direct] [--force] [--repo OWNER/NAME]
                                   install the runner workflow by pull request,
                                   or straight onto the default branch with --direct
   ci runs [N]                    list recent runner runs
-  ci cleanup                     delete leftover ci-agent-* tags (and old ci/agent-* branches)
+  ci cleanup [--all]             delete leftover ci-agent-* tags (and old ci/agent-* branches).
+                                  tags younger than 2 hours are kept unless you pass --all
   ci doctor                      check the setup
+  ci version                     print the version
 
 Light commands run on the laptop. Everything else goes to CI.
 USAGE
@@ -830,6 +1107,7 @@ main() {
     doctor) cmd_doctor "$@" ;;
     runs) cmd_runs "$@" ;;
     cleanup) cmd_cleanup "$@" ;;
+    version|-V|--version) cmd_version ;;
     help|-h|--help) usage ;;
     *) usage; die "unknown command: ${command}" ;;
   esac
