@@ -547,8 +547,13 @@ cmd_classify() {
   fi
 }
 
+# These two ask GitHub about the repository of this checkout. On a failure
+# they print why and fail, so that a caller cannot go on without an answer.
 repo_slug() {
-  gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null
+  local slug
+  slug="$(timeout 60 gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)"
+  [ -n "$slug" ] || die "could not get the GitHub repository of this checkout from gh. check the network and gh auth status, then try again."
+  printf '%s\n' "$slug"
 }
 
 CI_CLEANUP_TAG=""
@@ -575,7 +580,10 @@ cancel_on_signal() {
 }
 
 default_branch() {
-  gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null
+  local branch
+  branch="$(timeout 60 gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null || true)"
+  [ -n "$branch" ] || die "could not get the default branch of this repository from gh. check the network and gh auth status, then try again."
+  printf '%s\n' "$branch"
 }
 
 require_repo() {
@@ -647,10 +655,21 @@ guard_bulk() {
   local bytes
   bytes="$(git ls-files --others --exclude-standard -z 2>/dev/null \
     | xargs -0 -r stat -c %s 2>/dev/null \
-    | awk '{ total += $1 } END { print total + 0 }')"
+    | awk '{ total += $1 } END { print total + 0 }' || true)"
   if [ "${bytes:-0}" -gt 52428800 ]; then
     die "refusing to package: untracked files total $((bytes / 1024 / 1024))MB. commit them, ignore them, or remove them."
   fi
+}
+
+# Pushes the snapshot as a tag. Sometimes git reports a failed push when the
+# tag did get to GitHub. So on a failure, look at the tag on origin. If it
+# points at the snapshot, the push worked.
+push_snapshot() {
+  local ref="$1" tag="$2" pushed
+  git push --quiet --force origin "${ref}:refs/tags/${tag}" && return 0
+  pushed="$(git ls-remote origin "refs/tags/${tag}" 2>/dev/null | cut -f1 || true)"
+  [ "$pushed" = "$ref" ] || die "could not push ${tag} to origin"
+  printf 'ci: git reported an error, but %s is on origin. going on.\n' "$tag" >&2
 }
 
 # Saves the run artifact in the --out folder. Without --out, it goes in the ci
@@ -783,9 +802,7 @@ the runner echoes the command into the log, and anyone who can read the reposito
   require_repo
   local slug branch
   slug="$(repo_slug)"
-  [ -n "$slug" ] || die "could not resolve the GitHub repository for this checkout"
   branch="$(default_branch)"
-  [ -n "$branch" ] || die "could not resolve the default branch"
 
   if ! workflow_installed "$slug" "$branch"; then
     die "the ${WORKFLOW_NAME} workflow is not on ${branch} of ${slug}. run: ci install"
@@ -800,7 +817,7 @@ the runner echoes the command into the log, and anyone who can read the reposito
     ref="$(git rev-parse HEAD)"
   else
     guard_bulk
-    ref="$(snapshot_commit "origin/${branch}")"
+    ref="$(snapshot_commit "origin/${branch}")" || die "could not make the snapshot commit"
   fi
   load_secret_ignores "$(git rev-parse --show-toplevel)"
   if ! verify_ref_tree "$ref" "origin/${branch}"; then
@@ -813,17 +830,15 @@ if a secret is in an unpushed commit, rewrite that commit before you run ci agai
 
   local remote_tag
   remote_tag="ci-agent-$(date +%Y%m%d-%H%M%S)-$$"
-  git push --quiet --force origin "${ref}:refs/tags/${remote_tag}" \
-    || die "could not push ${remote_tag} to origin"
-  local push_done
-  push_done="$(date +%s)"
-
   CI_CLEANUP_TAG="$remote_tag"
   CI_CLEANUP_KEEP="$keep"
   trap cleanup_remote_tag EXIT
   trap 'cancel_on_signal 129' HUP
   trap 'cancel_on_signal 130' INT
   trap 'cancel_on_signal 143' TERM
+  push_snapshot "$ref" "$remote_tag"
+  local push_done
+  push_done="$(date +%s)"
 
   local encoded label
   encoded="$(printf '%s' "$command" | base64 | tr -d '\n')"
@@ -852,7 +867,7 @@ if a secret is in an unpushed commit, rewrite that commit before you run ci agai
       run_id="$(timeout 60 gh run list --repo "$slug" --workflow "$WORKFLOW_NAME" --limit 50 \
         --json databaseId,displayTitle,status 2>/dev/null \
         | jq -r --arg title "ci: ${label}" '.[] | select(.displayTitle == $title) | .databaseId' \
-        | head -1)"
+        | head -1 || true)"
       [ -n "$run_id" ] && break
       attempt=$((attempt + 1))
       sleep 2
@@ -1013,7 +1028,7 @@ cmd_install() {
   gh auth status >/dev/null 2>&1 || die "gh is not authenticated. run: gh auth login"
   if [ -z "$slug" ]; then
     git rev-parse --show-toplevel >/dev/null 2>&1 || die "not inside a git repository. pass --repo OWNER/NAME"
-    slug="$(repo_slug)" || die "could not resolve the GitHub repository for this checkout"
+    slug="$(repo_slug)"
   fi
   local branch
   branch="$(gh api "repos/${slug}" --jq .default_branch)" || die "could not read ${slug}"
@@ -1030,7 +1045,7 @@ cmd_install() {
   fi
 
   local commit
-  commit="$(workflow_commit "$slug" "$branch")"
+  commit="$(workflow_commit "$slug" "$branch" || true)"
   [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "could not build the workflow commit on ${slug}"
 
   if [ "$direct" -eq 1 ]; then
@@ -1086,13 +1101,13 @@ cmd_doctor() {
   fi
   if git rev-parse --show-toplevel >/dev/null 2>&1; then
     local slug branch
-    slug="$(repo_slug)"
-    branch="$(default_branch)"
-    info "ci: repository ${slug} on ${branch}"
-    if workflow_installed "$slug" "$branch"; then
-      info "ci: workflow installed"
+    if ! slug="$(repo_slug 2>/dev/null)" || ! branch="$(default_branch 2>/dev/null)"; then
+      info "ci: could not read the repository from GitHub"
+      problems=$((problems + 1))
+    elif workflow_installed "$slug" "$branch"; then
+      info "ci: repository ${slug} on ${branch}, workflow installed"
     else
-      info "ci: workflow missing. run: ci install"
+      info "ci: repository ${slug} on ${branch}, workflow missing. run: ci install"
       problems=$((problems + 1))
     fi
   else
