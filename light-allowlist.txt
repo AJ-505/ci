@@ -1,8 +1,9 @@
-# Commands that may run on the laptop without a CI round trip.
-# One glob pattern per line. Matched against the head word of every segment
-# of a command, after wrappers such as sudo, time, env and nohup are stripped.
-# A segment that matches nothing here is heavy and must go to CI.
-# Blank lines and lines starting with # are ignored.
+# The commands that can run on this machine, without a runner.
+# Each line is one glob pattern. ci splits a command line into parts at &&,
+# ||, ;, | and &. It removes words such as sudo, time, env and nohup from the
+# front of each part. Then it compares the first word with these patterns.
+# A part whose first word matches no pattern is heavy, and goes to a runner.
+# ci skips blank lines and lines that start with #.
 
 # File and directory inspection
 ls
@@ -77,7 +78,7 @@ groups
 pwd
 cd
 
-# Processes and memory
+# Processes and memory. pc is a local memory report tool.
 ps
 pgrep
 free
@@ -88,8 +89,8 @@ pc
 swapon
 nproc
 
-# Version control. Only the subcommands listed as heavy in the CLI are blocked.
+# Version control. The ci script marks some git subcommands as heavy, such as gc and bisect run.
 git
 
-# GitHub CLI. Read only or cheap writes. Never heavy.
+# GitHub CLI. It talks to GitHub and does little work on this machine.
 gh

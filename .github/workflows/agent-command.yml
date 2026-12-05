@@ -14,7 +14,7 @@ on:
         default: adhoc
         type: string
       deps:
-        description: "Dependency install mode: auto, install, none"
+        description: "Dependency install mode: auto or none"
         required: false
         default: auto
         type: string
@@ -202,6 +202,7 @@ jobs:
           timeout --signal=TERM --kill-after=30 "$LIMIT_SECONDS" bash -c "$CMD" 2>&1
           CODE=$?
           echo "$END"
+          echo "<<<CI_EXIT_${CODE}>>>"
           {
             echo "### Agent command"
             echo

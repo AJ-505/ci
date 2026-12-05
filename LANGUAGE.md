@@ -1,6 +1,6 @@
 # The language of ci
 
-`ci` lets coding agents run heavy commands on a GitHub Actions runner instead of on the machine. This file tells you what each word in the code, the output and the docs means. Each term has an example.
+`ci` lets coding agents run heavy commands on a GitHub Actions runner, not on your machine. This file tells you what each word in the code, the output and the docs means. Each term has an example. The terms start simple and build on each other, so read them in order the first time.
 
 ## Commands
 
@@ -67,8 +67,8 @@ The check that stops `ci run` before it packages a large directory that git does
 _Example_: `refusing to package: node_modules exists and is not ignored by git`.
 
 **Leftover tag**:
-A snapshot tag that stays on GitHub because `ci` stopped before it could delete the tag. `ci cleanup` deletes leftover tags.
-_Example_: You close the terminal while a run is in progress. The tag stays.
+A snapshot tag that stays on GitHub because `ci` could not delete it. `ci cleanup` deletes leftover tags.
+_Example_: The process of `ci run` is killed with `kill -9` while a run is in progress. The tag stays. A normal stop, such as Ctrl-C, cancels the run and deletes the tag.
 
 ## The secret gate
 
@@ -87,6 +87,10 @@ The part of the secret gate that reads the command string before dispatch. The r
 **Secret rule**:
 One pattern that the secret gate looks for, with a short name.
 _Example_: The rule `github-token` matches `ghp_` followed by 30 or more letters and digits.
+
+**Secret ignore file**:
+The file `.ci-secret-ignore` at the top of a repository. Each line is a glob pattern for a path. The secret gate does not scan a path that matches. Use it only for files with fake secrets, such as test fixtures. A `*` also matches `/`. A line that is only `*` does not work, because it would turn the gate off.
+_Example_: `tests/fixtures/*` skips every file in `tests/fixtures` and below it.
 
 **Placeholder**:
 A value in a `.env` file that is clearly not a real secret, so the gate accepts it.
@@ -130,7 +134,7 @@ _Example_: `cmd_b64` (the command in base64), `label`, `deps`, `timeout`, `artif
 
 **Run**:
 One execution of a workflow on a runner, from start to end.
-_Example_: `https://github.com/AJ-505/aisandbox/actions/runs/45254999294`.
+_Example_: `https://github.com/OWNER/REPO/actions/runs/45254999294`.
 
 **Run ID**:
 The number that identifies a run.
@@ -150,6 +154,10 @@ The full text that a run writes, with a step name and time on each line. GitHub 
 
 **Output markers**:
 The two lines `<<<CI_OUTPUT_START>>>` and `<<<CI_OUTPUT_END>>>` that the runner workflow writes around the command output. `ci run` prints only the text between them.
+
+**Exit marker**:
+The line `<<<CI_EXIT_N>>>` that the runner workflow writes after the command, where `N` is the exit code of the command. `ci run` exits with the same code. A failed run without the marker, for example from an old runner workflow, makes `ci run` exit with 1.
+_Example_: `<<<CI_EXIT_124>>>` after a command that timed out.
 
 **Artifact**:
 A file or group of files that a run uploads to GitHub, so that you can download it after the run. `--artifact PATH` tells the runner what to upload, and `--out DIR` tells `ci` where to save it.
