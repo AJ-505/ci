@@ -550,6 +550,75 @@ else
   fail "stop did not cancel cleanly (exit $rc, tags: $(remote_tags "$EXIT_REPO")): $(cat "$EXIT_LOG")"
 fi
 
+# a failed gh lookup prints why, and never exits without a message
+FLAKY_STUB="$TEST_ROOT/flaky-stub"
+mkdir -p "$FLAKY_STUB"
+cat > "$FLAKY_STUB/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"auth status"*) exit 0 ;;
+  *nameWithOwner*|*defaultBranchRef*) exit 1 ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$FLAKY_STUB/gh"
+for sub in "run -- make" "runs" "cleanup"; do
+  rc=0
+  # shellcheck disable=SC2086
+  out="$(cd "$EXIT_REPO" && PATH="$FLAKY_STUB:$PATH" "$CI_SCRIPT" $sub 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -q "could not get the GitHub repository" <<< "$out"; then
+    pass "ci $sub explains a failed gh lookup"
+  else
+    fail "ci $sub failed without a reason (exit $rc): $out"
+  fi
+done
+rc=0
+out="$(cd "$EXIT_REPO" && PATH="$FLAKY_STUB:$PATH" "$CI_SCRIPT" doctor 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && grep -q "could not read the repository from GitHub" <<< "$out" && grep -q "Actions minutes" <<< "$out"; then
+  pass "ci doctor reports a failed gh lookup and finishes its checks"
+else
+  fail "ci doctor stopped on a failed gh lookup (exit $rc): $out"
+fi
+
+# git can report a failed tag push when the tag did get to origin
+SHIM="$TEST_ROOT/git-shim"
+REAL_GIT="$(command -v git)"
+mkdir -p "$SHIM"
+cat > "$SHIM/git" <<SHIMEOF
+#!/usr/bin/env bash
+"$REAL_GIT" "\$@"
+rc=\$?
+case "\$*" in
+  *"push --quiet --force origin "*refs/tags/ci-agent-*) echo "fake: cannot lock ref" >&2; exit 1 ;;
+esac
+exit \$rc
+SHIMEOF
+chmod +x "$SHIM/git"
+rm -f "$EXIT_LOG"
+rc=0
+out="$(cd "$EXIT_REPO" && PATH="$SHIM:$EXIT_STUB:$PATH" CI_TEST_GH_LOG="$EXIT_LOG" CI_TEST_CONCLUSION=success \
+  CI_TEST_RUN_LOG='x\t<<<CI_EXIT_0>>>\n' XDG_CACHE_HOME="$TEST_ROOT/cache" "$CI_SCRIPT" run -- make 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && grep -q "is on origin. going on" <<< "$out" && [ -z "$(remote_tags "$EXIT_REPO")" ]; then
+  pass "run goes on when the tag got to origin, and deletes it after"
+else
+  fail "run stopped on a push that worked (exit $rc, tags: $(remote_tags "$EXIT_REPO")): $out"
+fi
+
+cat > "$SHIM/git" <<SHIMEOF
+#!/usr/bin/env bash
+case "\$*" in
+  *"push --quiet --force origin "*refs/tags/ci-agent-*) echo "fake: rejected" >&2; exit 1 ;;
+esac
+exec "$REAL_GIT" "\$@"
+SHIMEOF
+rc=0
+out="$(cd "$EXIT_REPO" && PATH="$SHIM:$EXIT_STUB:$PATH" CI_TEST_GH_LOG="$EXIT_LOG" "$CI_SCRIPT" run -- make 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && grep -q "could not push" <<< "$out" && [ -z "$(remote_tags "$EXIT_REPO")" ]; then
+  pass "run stops with a reason when the tag push really fails"
+else
+  fail "a failed push went wrong (exit $rc): $out"
+fi
+
 # install obeys --direct and never touches the working tree
 INSTALL_STUB="$TEST_ROOT/install-stub"
 INSTALL_LOG="$TEST_ROOT/install-gh.log"
