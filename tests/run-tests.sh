@@ -136,6 +136,38 @@ else
   fail "scan still blocks NODE_OPTIONS or GIT_COMMIT"
 fi
 
+IGNORE_DIR="$TEST_ROOT/ignore"
+mkdir -p "$IGNORE_DIR/tests/fixtures/deep"
+printf 'key = "%sIOSFODNN7EXAMPLE"\n' "$aws_prefix" > "$IGNORE_DIR/tests/fixtures/deep/aws.txt"
+if "$CI_SCRIPT" scan "$IGNORE_DIR" >/dev/null 2>&1; then
+  fail "scan accepted a fixture key without an ignore file"
+else
+  pass "scan flags a fixture key without an ignore file"
+fi
+printf '# fake keys for tests\ntests/fixtures/*\n' > "$IGNORE_DIR/.ci-secret-ignore"
+if "$CI_SCRIPT" scan "$IGNORE_DIR" >/dev/null 2>&1; then
+  pass ".ci-secret-ignore skips the listed paths, nested folders too"
+else
+  fail ".ci-secret-ignore did not skip tests/fixtures/*"
+fi
+printf '*\n' > "$IGNORE_DIR/.ci-secret-ignore"
+if out="$("$CI_SCRIPT" scan "$IGNORE_DIR" 2>&1)"; then
+  fail "a wildcard .ci-secret-ignore turned the gate off"
+elif grep -q "ignoring the wildcard line" <<< "$out"; then
+  pass "a wildcard .ci-secret-ignore is refused and the gate stays on"
+else
+  fail "wildcard .ci-secret-ignore gave the wrong error: $out"
+fi
+printf 'tests/fixtures/*\n' > "$IGNORE_DIR/.ci-secret-ignore"
+printf 'TOKEN=%s_abcdefghijklmnopqrstuvwxyz0123456789\n' "$gh_prefix" > "$IGNORE_DIR/leak.txt"
+if out="$("$CI_SCRIPT" scan "$IGNORE_DIR" 2>&1)"; then
+  fail ".ci-secret-ignore hid a file that it does not list"
+elif grep -q "leak.txt" <<< "$out" && ! grep -q "aws.txt" <<< "$out"; then
+  pass ".ci-secret-ignore leaves the other paths in the scan"
+else
+  fail ".ci-secret-ignore scanned the wrong files: $out"
+fi
+
 # end to end: the push gate
 STUB="$TEST_ROOT/stub"
 make_gh_stub "$STUB"
@@ -314,7 +346,7 @@ else
 fi
 
 # invalid values are refused before any GitHub call
-for bad in timeout:abc timeout:0 timeout:999 deps:maybe; do
+for bad in timeout:abc timeout:0 timeout:999 deps:maybe deps:install; do
   key="${bad%%:*}"
   val="${bad#*:}"
   rm -f "$GH_LOG"
@@ -432,6 +464,92 @@ else
   fail "non-empty --out was not refused cleanly: $out"
 fi
 
+IGNORE_REPO="$TEST_ROOT/repo-ignore"
+make_repo "$IGNORE_REPO"
+mkdir -p "$IGNORE_REPO/fixtures"
+printf 'key = "%sIOSFODNN7EXAMPLE"\n' "$aws_prefix" > "$IGNORE_REPO/fixtures/aws.txt"
+if (cd "$IGNORE_REPO" && PATH="$STUB:$PATH" "$CI_SCRIPT" run -- pnpm build >/dev/null 2>&1); then
+  fail "run pushed a fixture key without an ignore file"
+else
+  pass "run refuses a fixture key without an ignore file"
+fi
+printf 'fixtures/*\n' > "$IGNORE_REPO/.ci-secret-ignore"
+if out="$(cd "$IGNORE_REPO" && PATH="$STUB:$PATH" "$CI_SCRIPT" run -- pnpm build 2>&1)" && grep -q dispatched <<< "$out"; then
+  pass "run dispatches when .ci-secret-ignore lists the fixture"
+else
+  fail "run ignored .ci-secret-ignore: $out"
+fi
+
+# the exit code of the command comes back from the run log
+EXIT_STUB="$TEST_ROOT/exit-stub"
+EXIT_LOG="$TEST_ROOT/exit-gh.log"
+EXIT_REPO="$TEST_ROOT/repo-exit"
+mkdir -p "$EXIT_STUB"
+cat > "$EXIT_STUB/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in *"--input -"*) cat > /dev/null ;; esac
+printf '%s\n' "$*" >> "$CI_TEST_GH_LOG"
+case "$*" in
+  *"auth status"*) exit 0 ;;
+  *nameWithOwner*) printf 'AJ-505/selftest-fake\n' ;;
+  *defaultBranchRef*) printf 'main\n' ;;
+  *"contents/.github/workflows/agent-command.yml"*) exit 0 ;;
+  *"dispatches"*)
+    printf '{"workflow_run_id":12345,"html_url":"https://github.com/AJ-505/selftest-fake/actions/runs/12345"}\n' ;;
+  *"run view"*)
+    case "$*" in
+      *--log*) printf '%b' "$CI_TEST_RUN_LOG" ;;
+      *)
+        if [ -n "${CI_TEST_HANG:-}" ]; then
+          printf 'in_progress \n'
+        else
+          printf 'completed %s\n' "$CI_TEST_CONCLUSION"
+        fi
+        ;;
+    esac
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$EXIT_STUB/gh"
+make_repo "$EXIT_REPO"
+
+# expect_exit <want> <conclusion> <log>: ci run exits with <want>
+expect_exit() {
+  local want="$1" conclusion="$2" log="$3" rc=0
+  rm -f "$EXIT_LOG"
+  (cd "$EXIT_REPO" && PATH="$EXIT_STUB:$PATH" CI_TEST_GH_LOG="$EXIT_LOG" CI_TEST_CONCLUSION="$conclusion" \
+    CI_TEST_RUN_LOG="$log" XDG_CACHE_HOME="$TEST_ROOT/cache" "$CI_SCRIPT" run -- make >/dev/null 2>&1) || rc=$?
+  if [ "$rc" -eq "$want" ]; then
+    pass "run exits $want for a $conclusion run with log [${log//\\n/ }]"
+  else
+    fail "run exited $rc, not $want, for a $conclusion run with log [$log]"
+  fi
+}
+expect_exit 0 success 'x\t<<<CI_EXIT_0>>>\n'
+expect_exit 3 failure 'x\t<<<CI_OUTPUT_START>>>\nx\t<<<CI_EXIT_9>>>\nx\t<<<CI_OUTPUT_END>>>\nx\t<<<CI_EXIT_3>>>\n'
+expect_exit 124 failure 'x\t<<<CI_EXIT_124>>>\n'
+expect_exit 1 failure 'no marker from an old workflow\n'
+expect_exit 1 failure 'x\t<<<CI_EXIT_0>>>\n'
+
+# a stopped ci run cancels the run on GitHub and deletes its tag
+rm -f "$EXIT_LOG"
+(cd "$EXIT_REPO" && PATH="$EXIT_STUB:$PATH" CI_TEST_GH_LOG="$EXIT_LOG" CI_TEST_HANG=1 \
+  XDG_CACHE_HOME="$TEST_ROOT/cache" exec "$CI_SCRIPT" run -- make >/dev/null 2>&1) &
+RUN_PID=$!
+for _ in $(seq 1 50); do
+  grep -q "run view" "$EXIT_LOG" 2>/dev/null && break
+  sleep 0.2
+done
+kill -TERM "$RUN_PID"
+rc=0
+wait "$RUN_PID" || rc=$?
+if [ "$rc" -eq 143 ] && grep -q "run cancel 12345" "$EXIT_LOG" && [ -z "$(remote_tags "$EXIT_REPO")" ]; then
+  pass "a stopped run cancels the GitHub run and deletes its tag"
+else
+  fail "stop did not cancel cleanly (exit $rc, tags: $(remote_tags "$EXIT_REPO")): $(cat "$EXIT_LOG")"
+fi
+
 # install obeys --direct and never touches the working tree
 INSTALL_STUB="$TEST_ROOT/install-stub"
 INSTALL_LOG="$TEST_ROOT/install-gh.log"
@@ -524,14 +642,17 @@ fi
 # classify
 for c in 'pnpm typecheck' 'ls & cargo build' 'echo $(cargo build)' 'echo `cargo build`' \
   'find . -exec pnpm build \;' 'git -c alias.x="!pnpm build" x' 'git bisect run pnpm build' \
-  'opencode run "pnpm build"'; do
+  'opencode run "pnpm build"' 'ls "$(pnpm build)"' 'echo "`pnpm build`"' 'cat <(pnpm build)' \
+  'tee >(pnpm build)' 'git -C . -c alias.x=!make x' 'git --config-env=alias.x=X x' \
+  'git -C sub bisect run make'; do
   verdict="$("$CI_SCRIPT" classify "$c")"
   case "$verdict" in
     heavy*) pass "classify sends [$c] to ci" ;;
     *) fail "classify kept [$c] local: $verdict" ;;
   esac
 done
-for c in 'ls -la' 'rg "foo|bar" src' "rg 'a|b'" "awk '{print \$1}'" 'git status' 'nice -n 5 rg TODO src'; do
+for c in 'ls -la' 'rg "foo|bar" src' "rg 'a|b'" "awk '{print \$1}'" 'git status' 'nice -n 5 rg TODO src' \
+  "echo '\$(not run)'" 'git -C sub status' 'git --git-dir=.git log' 'git commit -c HEAD'; do
   verdict="$("$CI_SCRIPT" classify "$c")"
   if [ "$verdict" = "light" ]; then
     pass "classify keeps [$c] local"
