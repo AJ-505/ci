@@ -50,7 +50,7 @@ deploy_workflow() {
     --input - <<< "$(jq -n --arg base "$base" --arg blob "$blob" '{base_tree: $base, tree: [{path: "'"$WORKFLOW_PATH"'", mode: "100644", type: "blob", sha: $blob}]}')" \
     --jq .sha)"
   commit="$(gh api --method POST "repos/$repo/git/commits" \
-    --input - <<< "$(jq -n --arg tree "$tree" --arg parent "$base" '{message: "ci: mask secrets in agent command logs", tree: $tree, parents: [$parent]}')" \
+    --input - <<< "$(jq -n --arg tree "$tree" --arg parent "$base" '{message: "ci: update the agent command runner workflow", tree: $tree, parents: [$parent]}')" \
     --jq .sha)"
   gh api --method PATCH "repos/$repo/git/refs/heads/$branch" \
     --input - <<< "$(jq -n --arg sha "$commit" '{sha: $sha, force: false}')" >/dev/null
