@@ -27,6 +27,8 @@ The words in this file have exact meanings. See [LANGUAGE.md](./LANGUAGE.md).
 > Here is what "noisier" means:
 >
 > - Each command is one workflow run in the Actions tab of the repository.
+>   The run shows the default branch, because `ci` starts it there to share a
+>   package cache. The code that it runs is the snapshot, not the branch.
 > - Each run pushes a `ci-agent-*` tag to the repository, then deletes it. A
 >   workflow that starts on every push, or on every tag, also starts for each
 >   of these tags. Make sure that your other workflows ignore them.
@@ -94,8 +96,8 @@ If you stop `ci run`, for example with Ctrl-C, it cancels the run on GitHub.
    index and files do not change.
 2. The secret gate scans the snapshot, and every commit that the push would
    send. If it finds a secret, nothing is pushed.
-3. `ci` pushes the snapshot as a `ci-agent-*` tag, and starts the runner
-   workflow on that tag.
+3. `ci` pushes the snapshot as a `ci-agent-*` tag. It starts the runner
+   workflow on the default branch, and tells it to check out the tag.
 4. The runner installs the JavaScript packages, then runs the command.
 5. `ci` prints the command output from the run log, then deletes the tag.
 
@@ -105,8 +107,13 @@ The runner is `ubuntu-latest`. It has 2 cores and about 8GB of memory.
 
 The workflow sets up Node.js. It uses the version in `.nvmrc`, or in `engines`
 in `package.json`, or 22. Then it finds the package manager from the lock file
-(pnpm, bun, yarn or npm), installs the packages, and keeps a cache for the next
-run. Use `--deps none` to skip the install.
+(pnpm, bun, yarn or npm), and installs the packages. Use `--deps none` to skip
+the install.
+
+For pnpm, npm and bun, the runner keeps a package cache, so the next run
+installs faster. A run can only read the caches of its own branch and of the
+default branch. So `ci` starts each run on the default branch, and all runs
+share one cache.
 
 The workflow does not install packages for other languages. GitHub puts Python,
 Rust, Go, Java and other tools on the runner, so a command such as

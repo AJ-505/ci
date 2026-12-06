@@ -818,6 +818,13 @@ the runner echoes the command into the log, and anyone who can read the reposito
   if ! workflow_installed "$slug" "$branch"; then
     die "the ${WORKFLOW_NAME} workflow is not on ${branch} of ${slug}. run: ci install"
   fi
+  local shared_cache=0 remote_workflow
+  remote_workflow="$(workflow_content "$slug" "$branch")"
+  if grep -qE '^ +snapshot:$' <<< "$remote_workflow"; then
+    shared_cache=1
+  else
+    info "ci: the ${WORKFLOW_NAME} workflow on ${branch} is old, so this run cannot use the shared package cache. run: ci install" >&2
+  fi
 
   git fetch --quiet origin "${branch}:refs/remotes/origin/${branch}" 2>/dev/null \
     || die "could not fetch ${branch} from origin. the secret gate needs it to know what the push would send."
@@ -855,20 +862,31 @@ if a secret is in an unpushed commit, rewrite that commit before you run ci agai
   encoded="$(printf '%s' "$command" | base64 | tr -d '\n')"
   label="agent-$(date +%H%M%S)-$$"
 
+  # The run starts on the default branch and checks out the snapshot tag. A
+  # run can only read the caches of its own branch and of the default branch,
+  # so this lets every run share one package cache. An old workflow has no
+  # snapshot input, so its run starts on the tag.
+  local dispatch_ref="refs/tags/${remote_tag}" snapshot=""
+  if [ "$shared_cache" -eq 1 ]; then
+    dispatch_ref="refs/heads/${branch}"
+    snapshot="refs/tags/${remote_tag}"
+  fi
   local dispatch_json
   dispatch_json="$(jq -n \
-    --arg ref "refs/tags/${remote_tag}" \
+    --arg ref "$dispatch_ref" \
+    --arg snapshot "$snapshot" \
     --arg cmd "$encoded" \
     --arg label "$label" \
     --arg deps "$deps" \
     --arg artifact "$artifact" \
     --arg timeout "$timeout_minutes" \
     '{ref: $ref, return_run_details: true,
-      inputs: {cmd_b64: $cmd, label: $label, deps: $deps, timeout: $timeout, artifact: $artifact}}')"
+      inputs: ({cmd_b64: $cmd, label: $label, deps: $deps, timeout: $timeout, artifact: $artifact}
+        + (if $snapshot == "" then {} else {snapshot: $snapshot} end))}')"
 
   local run_id="" url="" dispatch_out
   dispatch_out="$(gh_send POST "repos/${slug}/actions/workflows/${WORKFLOW_NAME}.yml/dispatches" "$dispatch_json")" \
-    || die "could not dispatch the workflow on ${slug}"
+    || die "could not dispatch the workflow on ${slug}. if GitHub says an input is unexpected, the workflow is old. run: ci install"
   run_id="$(jq -r '.workflow_run_id // empty' <<< "$dispatch_out" 2>/dev/null || true)"
   url="$(jq -r '.html_url // empty' <<< "$dispatch_out" 2>/dev/null || true)"
 
