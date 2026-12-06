@@ -378,7 +378,9 @@ case "$*" in
   *"auth status"*) exit 0 ;;
   *nameWithOwner*) printf 'AJ-505/selftest-fake\n' ;;
   *defaultBranchRef*) printf 'main\n' ;;
-  *"contents/.github/workflows/agent-command.yml"*) exit 0 ;;
+  *"contents/.github/workflows/agent-command.yml"*)
+    case "$*" in *"--jq .content"*) [ -z "${CI_TEST_WORKFLOW_B64:-}" ] || cat "$CI_TEST_WORKFLOW_B64" ;; esac
+    exit 0 ;;
   *"workflow run"*)
     for arg in "$@"; do
       case "$arg" in label=*) printf '%s' "${arg#label=}" > "$CI_TEST_GH_LOG.label" ;; esac
@@ -405,9 +407,13 @@ STUB
 chmod +x "$ART_STUB/gh"
 make_repo "$ART_REPO"
 
+ART_WORKFLOW_B64="$TEST_ROOT/art-workflow.b64"
+base64 < "$(dirname "$CI_SCRIPT")/.github/workflows/agent-command.yml" > "$ART_WORKFLOW_B64"
+
 art_run() {
   rm -f "$ART_LOG"
-  (cd "$ART_REPO" && PATH="$ART_STUB:$PATH" CI_TEST_GH_LOG="$ART_LOG" XDG_CACHE_HOME="$TEST_ROOT/cache" "$CI_SCRIPT" "$@" 2>&1)
+  (cd "$ART_REPO" && PATH="$ART_STUB:$PATH" CI_TEST_GH_LOG="$ART_LOG" CI_TEST_WORKFLOW_B64="$ART_WORKFLOW_B64" \
+    XDG_CACHE_HOME="$TEST_ROOT/cache" "$CI_SCRIPT" "$@" 2>&1)
 }
 
 if out="$(art_run run --artifact 'dist/*.AppImage' --out "$ART_OUT" -- pnpm build)"; then
@@ -430,6 +436,24 @@ if out="$(art_run run --artifact 'dist/*.AppImage' -- pnpm build)" \
   pass "run --artifact without --out downloads into the ci cache"
 else
   fail "default artifact dir was wrong: $out $(cat "$ART_LOG")"
+fi
+
+if out="$(art_run run -- pnpm build)" \
+  && jq -e 'select(.ref == "refs/heads/main" and (.inputs.snapshot | startswith("refs/tags/ci-agent-")))' \
+    < <(grep -o '{"ref".*}' "$ART_LOG") >/dev/null; then
+  pass "run starts on the default branch and passes the snapshot tag, so runs share a cache"
+else
+  fail "run dispatched the wrong ref or snapshot: $(grep -o '{"ref".*}' "$ART_LOG")"
+fi
+
+rm -f "$ART_LOG"
+if out="$(cd "$ART_REPO" && PATH="$ART_STUB:$PATH" CI_TEST_GH_LOG="$ART_LOG" XDG_CACHE_HOME="$TEST_ROOT/cache" "$CI_SCRIPT" run -- pnpm build 2>&1)" \
+  && grep -q "workflow on main is old" <<< "$out" \
+  && jq -e 'select((.ref | startswith("refs/tags/ci-agent-")) and (.inputs | has("snapshot") | not))' \
+    < <(grep -o '{"ref".*}' "$ART_LOG") >/dev/null; then
+  pass "run with an old workflow starts on the tag, sends no snapshot input, and says to run ci install"
+else
+  fail "run with an old workflow went wrong: $out $(grep -o '{"ref".*}' "$ART_LOG")"
 fi
 
 if out="$(art_run run -- pnpm build)" && ! grep -qF "run download" "$ART_LOG" && ! grep -qE 'artifact=[^ ]' "$ART_LOG"; then
