@@ -562,9 +562,34 @@ gh_repo_view() {
   return 1
 }
 
+# These two print why they failed, so that a caller cannot go on without an
+# answer, and cannot stop without a reason.
 repo_slug() {
   gh_repo_view nameWithOwner .nameWithOwner \
     || die "could not get the GitHub repository of this checkout from gh, after 3 tries. check the network and gh auth status, then try again."
+}
+
+CI_CLEANUP_TAG=""
+CI_CLEANUP_KEEP=0
+CI_CANCEL_RUN=""
+CI_CANCEL_SLUG=""
+
+cleanup_remote_tag() {
+  [ -n "$CI_CLEANUP_TAG" ] || return 0
+  [ "$CI_CLEANUP_KEEP" -eq 1 ] && return 0
+  git push --quiet origin ":refs/tags/${CI_CLEANUP_TAG}" >/dev/null 2>&1 || true
+  CI_CLEANUP_TAG=""
+}
+
+# Runs when something stops ci run, for example Ctrl-C or an agent timeout.
+# The run on GitHub does not stop by itself, so this cancels it. Then the exit
+# trap deletes the snapshot tag.
+cancel_on_signal() {
+  if [ -n "$CI_CANCEL_RUN" ]; then
+    printf 'ci: stopped. cancelling run %s\n' "$CI_CANCEL_RUN" >&2
+    timeout 30 gh run cancel "$CI_CANCEL_RUN" --repo "$CI_CANCEL_SLUG" >/dev/null 2>&1 || true
+  fi
+  exit "$1"
 }
 
 default_branch() {
