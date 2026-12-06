@@ -547,13 +547,26 @@ cmd_classify() {
   fi
 }
 
-# These two ask GitHub about the repository of this checkout. On a failure
-# they print why and fail, so that a caller cannot go on without an answer.
+# Asks gh for one field of the repository of this checkout. GitHub sometimes
+# fails a call for no lasting reason, so try 3 times before giving up.
+gh_repo_view() {
+  local field="$1" query="$2" value attempt
+  for attempt in 1 2 3; do
+    value="$(timeout 60 gh repo view --json "$field" --jq "$query" 2>/dev/null || true)"
+    if [ -n "$value" ]; then
+      printf '%s\n' "$value"
+      return 0
+    fi
+    [ "$attempt" -eq 3 ] || sleep "$((attempt * 2))"
+  done
+  return 1
+}
+
+# These two print why they failed, so that a caller cannot go on without an
+# answer, and cannot stop without a reason.
 repo_slug() {
-  local slug
-  slug="$(timeout 60 gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)"
-  [ -n "$slug" ] || die "could not get the GitHub repository of this checkout from gh. check the network and gh auth status, then try again."
-  printf '%s\n' "$slug"
+  gh_repo_view nameWithOwner .nameWithOwner \
+    || die "could not get the GitHub repository of this checkout from gh, after 3 tries. check the network and gh auth status, then try again."
 }
 
 CI_CLEANUP_TAG=""
@@ -580,10 +593,8 @@ cancel_on_signal() {
 }
 
 default_branch() {
-  local branch
-  branch="$(timeout 60 gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null || true)"
-  [ -n "$branch" ] || die "could not get the default branch of this repository from gh. check the network and gh auth status, then try again."
-  printf '%s\n' "$branch"
+  gh_repo_view defaultBranchRef .defaultBranchRef.name \
+    || die "could not get the default branch of this repository from gh, after 3 tries. check the network and gh auth status, then try again."
 }
 
 require_repo() {
