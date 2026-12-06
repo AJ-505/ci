@@ -580,6 +580,30 @@ else
   fail "ci doctor stopped on a failed gh lookup (exit $rc): $out"
 fi
 
+# a gh lookup that fails once is tried again
+ONCE_STUB="$TEST_ROOT/once-stub"
+mkdir -p "$ONCE_STUB"
+cat > "$ONCE_STUB/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *nameWithOwner*)
+    if [ ! -f "$CI_TEST_GH_LOG.failed" ]; then touch "$CI_TEST_GH_LOG.failed"; exit 1; fi
+    printf 'AJ-505/selftest-fake\n' ;;
+  *) exec "$CI_TEST_REAL_STUB" "$@" ;;
+esac
+STUB
+chmod +x "$ONCE_STUB/gh"
+rm -f "$EXIT_LOG" "$EXIT_LOG.failed"
+rc=0
+out="$(cd "$EXIT_REPO" && PATH="$ONCE_STUB:$PATH" CI_TEST_REAL_STUB="$EXIT_STUB/gh" CI_TEST_GH_LOG="$EXIT_LOG" \
+  CI_TEST_CONCLUSION=success CI_TEST_RUN_LOG='x\t<<<CI_EXIT_0>>>\n' XDG_CACHE_HOME="$TEST_ROOT/cache" \
+  "$CI_SCRIPT" run -- make 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$EXIT_LOG.failed" ] && grep -q dispatched <<< "$out"; then
+  pass "run tries a failed gh lookup again and goes on"
+else
+  fail "run gave up on a gh lookup that failed once (exit $rc): $out"
+fi
+
 # git can report a failed tag push when the tag did get to origin
 SHIM="$TEST_ROOT/git-shim"
 REAL_GIT="$(command -v git)"
