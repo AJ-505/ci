@@ -28,12 +28,17 @@ on:
         required: false
         default: ""
         type: string
+      snapshot:
+        description: "Snapshot tag to check out. Empty means the ref of the run"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: agent-command-${{ github.ref }}
+  group: agent-command-${{ inputs.snapshot || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -44,6 +49,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.snapshot || github.ref }}
           fetch-depth: 1
           persist-credentials: false
 

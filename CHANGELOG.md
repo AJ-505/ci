@@ -14,6 +14,7 @@ The first public release.
 - Refuse a command that contains a secret, because the runner writes the
   command in the log.
 - Exit with the exit code of the command.
+- Share one package cache across runs, for pnpm, npm and bun.
 - Cancel the run on GitHub when `ci run` is stopped.
 - Download a run artifact with `--artifact` and `--out`.
 - Add and update the runner workflow with `ci install`.

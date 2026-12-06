@@ -51,7 +51,7 @@ A private copy of git's staging area that `ci` uses to build the snapshot. It is
 _Example_: `GIT_INDEX_FILE=/tmp/ci-index.Ab12 git add -A` stages into the temporary index, not into `.git/index`.
 
 **Snapshot tag**:
-The git tag that holds the snapshot on GitHub while the run is in progress. Its name starts with `ci-agent-`, then the time and a process number.
+The git tag that holds the snapshot on GitHub while the run is in progress. Its name starts with `ci-agent-`, then the time and a process number. The run starts on the default branch, and the `snapshot` input tells it to check out this tag. This way, all runs share the package cache of the default branch.
 _Example_: `ci-agent-20261106-161249-534782`.
 
 **Push**:
@@ -125,12 +125,12 @@ A request to GitHub to start a workflow now. `ci run` sends one dispatch for eac
 
 **workflow_dispatch**:
 The GitHub event that starts one named workflow on request, with inputs that the workflow declares. This is how `ci run` starts the runner workflow. GitHub refuses inputs that the workflow does not declare.
-_Example_: `gh workflow run agent-command --ref refs/tags/ci-agent-... -f cmd_b64=cG5wbSBidWlsZA==`.
+_Example_: `gh workflow run agent-command --ref main -f snapshot=refs/tags/ci-agent-... -f cmd_b64=cG5wbSBidWlsZA==`.
 _Read_: [The workflow_dispatch event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch), [Create a workflow dispatch event (REST)](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
 
 **Input**:
 A named value that a dispatch gives to the runner workflow.
-_Example_: `cmd_b64` (the command in base64), `label`, `deps`, `timeout`, `artifact`.
+_Example_: `cmd_b64` (the command in base64), `label`, `deps`, `timeout`, `artifact`, `snapshot`.
 
 **Run**:
 One execution of a workflow on a runner, from start to end.
